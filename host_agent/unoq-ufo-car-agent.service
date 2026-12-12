@@ -1,0 +1,14 @@
+[Unit]
+Description=UNO Q UFO RTSP FFmpeg + Bluetooth AFMotor Car Host Agent
+After=network.target bluetooth.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/arduino/ArduinoApps/uno-q-ufo-yolo-bt
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 /home/arduino/ArduinoApps/uno-q-ufo-yolo-bt/host_agent/car_host_agent.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

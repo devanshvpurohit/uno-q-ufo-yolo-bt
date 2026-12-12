@@ -1,0 +1,10 @@
+name: "UNO Q UFO YOLO BT Car"
+icon: "🛸"
+description: "90°-rotated RC UFO RTSP FPV camera + 24/7 YOLO + MiDaS depth navigation, TFT HUD joystick, HC-05 AFMotor car, ESP32 BLE DHT11+HW-103 node, ONNX plant AI, and local Qwen3.5 Rover LLM."
+bricks:
+  - arduino:web_ui
+  - arduino:object_detection
+  - arduino:llm:
+      model: llamacpp:Qwen3.5-0.8B-Q4_0
+      variables:
+        LLAMA_ARG_CTX_SIZE: "2048"

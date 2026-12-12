@@ -1,0 +1,513 @@
+{
+  "frey": [
+    {
+      "id": 0,
+      "raw_name": "banana_bract_mosaic_virus",
+      "crop": "Banana",
+      "disease": "Bract Mosaic Virus",
+      "is_healthy": false,
+      "display_name": "Banana \u2014 Bract Mosaic Virus",
+      "scientific_name": "Banana bract mosaic virus (BBrMV)",
+      "recommendation": "Eradicate and burn infected plants. Disinfect machetes and pruning knives. Control aphid vectors using neem oil."
+    },
+    {
+      "id": 1,
+      "raw_name": "banana_cordana",
+      "crop": "Banana",
+      "disease": "Cordana Leaf Spot",
+      "is_healthy": false,
+      "display_name": "Banana \u2014 Cordana Leaf Spot",
+      "scientific_name": "Cordana musae",
+      "recommendation": "Prune decaying leaves. Ensure proper spacing to enhance air movement. Apply protectant mancozeb or chlorothalonil."
+    },
+    {
+      "id": 2,
+      "raw_name": "banana_healthy",
+      "crop": "Banana",
+      "disease": "Healthy",
+      "is_healthy": true,
+      "display_name": "Banana \u2014 Healthy Leaf",
+      "scientific_name": "Musa acuminata",
+      "recommendation": "Foliage and pseudostem are vigorous. Maintain balanced nitrogen-potassium feeding and routine de-suckering."
+    },
+    {
+      "id": 3,
+      "raw_name": "banana_insectpest",
+      "crop": "Banana",
+      "disease": "Insect Pest Damage",
+      "is_healthy": false,
+      "display_name": "Banana \u2014 Insect Pest Damage",
+      "scientific_name": "Cosmopolites sordidus / Thrips",
+      "recommendation": "Inspect pseudostem base for banana weevil borer galleries. Deploy pheromone traps and entomopathogenic nematodes."
+    },
+    {
+      "id": 4,
+      "raw_name": "banana_moko",
+      "crop": "Banana",
+      "disease": "Moko Disease (Bacterial Wilt)",
+      "is_healthy": false,
+      "display_name": "Banana \u2014 Moko Bacterial Wilt",
+      "scientific_name": "Ralstonia solanacearum race 2",
+      "recommendation": "CRITICAL: Quarantine pathogen. Uproot and burn infected mats. Bag male flower buds to prevent insect vector transmission."
+    },
+    {
+      "id": 5,
+      "raw_name": "banana_panama",
+      "crop": "Banana",
+      "disease": "Panama Disease (Fusarium Wilt)",
+      "is_healthy": false,
+      "display_name": "Banana \u2014 Panama Fusarium Wilt",
+      "scientific_name": "Fusarium oxysporum f. sp. cubense",
+      "recommendation": "Soil-borne fungal wilt. Prevent soil/water movement from infected block. Replant with resistant somaclones."
+    },
+    {
+      "id": 6,
+      "raw_name": "banana_pestalotiopsis",
+      "crop": "Banana",
+      "disease": "Pestalotiopsis Leaf Spot",
+      "is_healthy": false,
+      "display_name": "Banana \u2014 Pestalotiopsis Leaf Spot",
+      "scientific_name": "Pestalotiopsis microspora",
+      "recommendation": "Apply preventive copper oxychloride. Remove severely spotted lower leaves before the onset of the monsoon."
+    },
+    {
+      "id": 7,
+      "raw_name": "banana_sigatoka",
+      "crop": "Banana",
+      "disease": "Black Sigatoka",
+      "is_healthy": false,
+      "display_name": "Banana \u2014 Black Sigatoka",
+      "scientific_name": "Pseudocercospora fijiensis",
+      "recommendation": "Apply systemic triazole or strobilurin fungicides in rotation with agricultural mineral oil. Strip diseased leaf tips promptly."
+    },
+    {
+      "id": 8,
+      "raw_name": "banana_yb_sigatoka",
+      "crop": "Banana",
+      "disease": "Yellow Sigatoka",
+      "is_healthy": false,
+      "display_name": "Banana \u2014 Yellow Sigatoka",
+      "scientific_name": "Pseudocercospora musae",
+      "recommendation": "De-leaf lower infected canopies. Improve field drainage and apply preventive copper hydroxide sprays."
+    },
+    {
+      "id": 9,
+      "raw_name": "cauliflower_Blackrot",
+      "crop": "Cauliflower",
+      "disease": "Black Rot",
+      "is_healthy": false,
+      "display_name": "Cauliflower \u2014 Black Rot",
+      "scientific_name": "Xanthomonas campestris pv. campestris",
+      "recommendation": "Hot-water seed treatment (50\u00b0C for 25 min). Spray copper hydroxide bactericide. Practice 3-year non-brassica crop rotation."
+    },
+    {
+      "id": 10,
+      "raw_name": "cauliflower_bacterial _spot _rot",
+      "crop": "Cauliflower",
+      "disease": "Bacterial Spot & Soft Rot",
+      "is_healthy": false,
+      "display_name": "Cauliflower \u2014 Bacterial Soft Rot",
+      "scientific_name": "Pectobacterium carotovorum",
+      "recommendation": "Avoid overhead irrigation during curding. Prevent mechanical damage during hoeing. Disinfect harvesting tools."
+    },
+    {
+      "id": 11,
+      "raw_name": "cauliflower_downy_mildew",
+      "crop": "Cauliflower",
+      "disease": "Downy Mildew",
+      "is_healthy": false,
+      "display_name": "Cauliflower \u2014 Downy Mildew",
+      "scientific_name": "Hyaloperonospora brassicae",
+      "recommendation": "Apply metalaxyl-mancozeb or fosetyl-aluminum. Avoid evening watering and reduce plant density for aeration."
+    },
+    {
+      "id": 12,
+      "raw_name": "cauliflower_healthy",
+      "crop": "Cauliflower",
+      "disease": "Healthy",
+      "is_healthy": true,
+      "display_name": "Cauliflower \u2014 Healthy Foliage",
+      "scientific_name": "Brassica oleracea var. botrytis",
+      "recommendation": "Healthy curd and waxy foliage. Maintain uniform soil moisture and boron supplementation to prevent hollow stem."
+    },
+    {
+      "id": 13,
+      "raw_name": "chilli_anthracnose",
+      "crop": "Chilli",
+      "disease": "Anthracnose (Dieback / Fruit Rot)",
+      "is_healthy": false,
+      "display_name": "Chilli \u2014 Anthracnose Fruit Rot",
+      "scientific_name": "Colletotrichum capsici",
+      "recommendation": "Spray azoxystrobin or difenoconazole. Remove dried mummified fruit twigs. Use disease-free certified seeds."
+    },
+    {
+      "id": 14,
+      "raw_name": "chilli_healthy",
+      "crop": "Chilli",
+      "disease": "Healthy",
+      "is_healthy": true,
+      "display_name": "Chilli \u2014 Healthy Leaf",
+      "scientific_name": "Capsicum annuum",
+      "recommendation": "Vigorous dark green foliage. Maintain balanced drip fertigation and periodic whitefly/thrips scouting."
+    },
+    {
+      "id": 15,
+      "raw_name": "chilli_leafcurl",
+      "crop": "Chilli",
+      "disease": "Leaf Curl Virus",
+      "is_healthy": false,
+      "display_name": "Chilli \u2014 Leaf Curl Virus",
+      "scientific_name": "Chilli leaf curl virus (ChiLCV)",
+      "recommendation": "Whitefly-vectored geminivirus. Install yellow sticky traps. Spray acetamiprid or thiamethoxam to control whitefly populations."
+    },
+    {
+      "id": 16,
+      "raw_name": "chilli_leafspot",
+      "crop": "Chilli",
+      "disease": "Cercospora Leaf Spot",
+      "is_healthy": false,
+      "display_name": "Chilli \u2014 Cercospora Leaf Spot",
+      "scientific_name": "Cercospora capsici",
+      "recommendation": "Spray mancozeb or carbendazim at first onset of circular frog-eye lesions. Deep bury crop residues post-harvest."
+    },
+    {
+      "id": 17,
+      "raw_name": "chilli_whitefly",
+      "crop": "Chilli",
+      "disease": "Whitefly Infestation",
+      "is_healthy": false,
+      "display_name": "Chilli \u2014 Whitefly Infestation",
+      "scientific_name": "Bemisia tabaci",
+      "recommendation": "Release encarsia parasitoid wasps or chrysoperla. Spray insecticidal soap or 2% neem oil to suppress egg laying."
+    },
+    {
+      "id": 18,
+      "raw_name": "chilli_yellowish",
+      "crop": "Chilli",
+      "disease": "Yellow Mosaic & Chlorosis",
+      "is_healthy": false,
+      "display_name": "Chilli \u2014 Yellowing / Chlorosis",
+      "scientific_name": "Pepper yellow mosaic virus / Micro-nutrient deficiency",
+      "recommendation": "Apply chelated zinc and iron foliar sprays. Test soil for root-knot nematode damage."
+    },
+    {
+      "id": 19,
+      "raw_name": "groundnut_early_leaf_spot",
+      "crop": "Groundnut",
+      "disease": "Early Leaf Spot (Tikka)",
+      "is_healthy": false,
+      "display_name": "Groundnut \u2014 Early Leaf Spot",
+      "scientific_name": "Cercospora arachidicola",
+      "recommendation": "Apply chlorothalonil or tebuconazole starting 35-40 days after sowing. Rotate with maize or sorghum."
+    },
+    {
+      "id": 20,
+      "raw_name": "groundnut_early_rust",
+      "crop": "Groundnut",
+      "disease": "Early Rust",
+      "is_healthy": false,
+      "display_name": "Groundnut \u2014 Early Rust",
+      "scientific_name": "Puccinia arachidis",
+      "recommendation": "Spray hexaconazole or propiconazole at appearance of orange-brown pustules on underside of leaves."
+    },
+    {
+      "id": 21,
+      "raw_name": "groundnut_healthy",
+      "crop": "Groundnut",
+      "disease": "Healthy",
+      "is_healthy": true,
+      "display_name": "Groundnut \u2014 Healthy Leaf",
+      "scientific_name": "Arachis hypogaea",
+      "recommendation": "Strong vegetative canopy. Ensure calcium/gypsum availability at pegging stage for pod development."
+    },
+    {
+      "id": 22,
+      "raw_name": "groundnut_late_leaf_spot",
+      "crop": "Groundnut",
+      "disease": "Late Leaf Spot",
+      "is_healthy": false,
+      "display_name": "Groundnut \u2014 Late Leaf Spot",
+      "scientific_name": "Cercosporidium personatum",
+      "recommendation": "Apply systemic strobilurin + triazole tank-mix. Harvest promptly at maturity to avoid pod shedding."
+    },
+    {
+      "id": 23,
+      "raw_name": "groundnut_nutrition_deficiency",
+      "crop": "Groundnut",
+      "disease": "Nutrient Deficiency",
+      "is_healthy": false,
+      "display_name": "Groundnut \u2014 Nutrient Deficiency",
+      "scientific_name": "Iron / Zinc Deficiency",
+      "recommendation": "Soil test pH. Apply foliar zinc sulfate (0.5%) and ferrous sulfate (1.0%) with lime to correct chlorosis."
+    },
+    {
+      "id": 24,
+      "raw_name": "groundnut_rust",
+      "crop": "Groundnut",
+      "disease": "Rust Pustules",
+      "is_healthy": false,
+      "display_name": "Groundnut \u2014 Rust",
+      "scientific_name": "Puccinia arachidis",
+      "recommendation": "Apply wettable sulfur or triadimefon fungicide. Avoid excessive plant density in humid conditions."
+    },
+    {
+      "id": 25,
+      "raw_name": "radish_black_leaf_spot",
+      "crop": "Radish",
+      "disease": "Black Leaf Spot",
+      "is_healthy": false,
+      "display_name": "Radish \u2014 Black Leaf Spot",
+      "scientific_name": "Alternaria raphani",
+      "recommendation": "Hot-water seed treatment (50\u00b0C for 20 min). Apply iprodione or mancozeb sprays at 10-day intervals."
+    },
+    {
+      "id": 26,
+      "raw_name": "radish_downey_mildew",
+      "crop": "Radish",
+      "disease": "Downy Mildew",
+      "is_healthy": false,
+      "display_name": "Radish \u2014 Downy Mildew",
+      "scientific_name": "Peronospora parasitica",
+      "recommendation": "Spray copper oxychloride or cymoxanil. Improve furrow drainage and weed management to reduce relative humidity."
+    },
+    {
+      "id": 27,
+      "raw_name": "radish_flea_beetle",
+      "crop": "Radish",
+      "disease": "Flea Beetle Damage",
+      "is_healthy": false,
+      "display_name": "Radish \u2014 Flea Beetle Shot-Holes",
+      "scientific_name": "Phyllotreta cruciferae",
+      "recommendation": "Deploy floating row covers over young seedlings. Dust with diatomaceous earth or apply pyrethrin spray."
+    },
+    {
+      "id": 28,
+      "raw_name": "radish_healthy",
+      "crop": "Radish",
+      "disease": "Healthy",
+      "is_healthy": true,
+      "display_name": "Radish \u2014 Healthy Leaf",
+      "scientific_name": "Raphanus sativus",
+      "recommendation": "Foliage is crisp and uniform. Maintain consistent soil moisture to prevent root cracking."
+    },
+    {
+      "id": 29,
+      "raw_name": "radish_mosaic",
+      "crop": "Radish",
+      "disease": "Radish Mosaic Virus",
+      "is_healthy": false,
+      "display_name": "Radish \u2014 Mosaic Virus",
+      "scientific_name": "Radish mosaic virus (RaMV)",
+      "recommendation": "Aphid-borne comovirus. Rogue out infected stunted plants. Disinfect field tools with trisodium phosphate."
+    }
+  ],
+  "agrivision": [
+    {
+      "id": 0,
+      "raw_name": "Corn_Blight",
+      "crop": "Corn (Maize)",
+      "disease": "Northern Leaf Blight",
+      "is_healthy": false,
+      "display_name": "Corn (Maize) \u2014 Northern Leaf Blight",
+      "recommendation": "Remove heavily blighted lower leaves; improve airflow and apply mancozeb/azoxystrobin if spreading."
+    },
+    {
+      "id": 1,
+      "raw_name": "Corn_Common_Rust",
+      "crop": "Corn (Maize)",
+      "disease": "Common Rust",
+      "is_healthy": false,
+      "display_name": "Corn (Maize) \u2014 Common Rust",
+      "recommendation": "Monitor pustule spread in cool humid weather; consider resistant hybrids or triazole spray if severe."
+    },
+    {
+      "id": 2,
+      "raw_name": "Corn_Gray_Leaf_Spot",
+      "crop": "Corn (Maize)",
+      "disease": "Gray Leaf Spot",
+      "is_healthy": false,
+      "display_name": "Corn (Maize) \u2014 Gray Leaf Spot",
+      "recommendation": "Rotate away from continuous maize, bury crop residue, and apply strobilurin fungicide at tassel if needed."
+    },
+    {
+      "id": 3,
+      "raw_name": "Corn_Healthy",
+      "crop": "Corn (Maize)",
+      "disease": "Healthy",
+      "is_healthy": true,
+      "display_name": "Corn (Maize) \u2014 Healthy Leaf",
+      "recommendation": "Maize foliage looks clean and vigorous. Maintain balanced nitrogen and soil moisture."
+    },
+    {
+      "id": 4,
+      "raw_name": "Cotton_Aphids",
+      "crop": "Cotton",
+      "disease": "Aphid Infestation",
+      "is_healthy": false,
+      "display_name": "Cotton \u2014 Aphid Infestation",
+      "recommendation": "Check leaf undersides; deploy neem oil / insecticidal soap or encourage ladybird predators."
+    },
+    {
+      "id": 5,
+      "raw_name": "Cotton_Army worm",
+      "crop": "Cotton",
+      "disease": "Armyworm Damage",
+      "is_healthy": false,
+      "display_name": "Cotton \u2014 Armyworm Damage",
+      "recommendation": "Inspect bracts and squares early morning; apply Bacillus thuringiensis (Bt) or pheromone traps."
+    },
+    {
+      "id": 6,
+      "raw_name": "Cotton_Bacterial blight",
+      "crop": "Cotton",
+      "disease": "Bacterial Blight",
+      "is_healthy": false,
+      "display_name": "Cotton \u2014 Bacterial Blight",
+      "recommendation": "Avoid overhead irrigation and field work when wet; remove infected debris and apply copper bactericide."
+    },
+    {
+      "id": 7,
+      "raw_name": "Cotton_Healthy",
+      "crop": "Cotton",
+      "disease": "Healthy",
+      "is_healthy": true,
+      "display_name": "Cotton \u2014 Healthy Leaf",
+      "recommendation": "Cotton canopy is healthy. Continue routine scouting for sucking pests."
+    },
+    {
+      "id": 8,
+      "raw_name": "Jute_Cescospora Leaf Spot",
+      "crop": "Jute",
+      "disease": "Cercospora Leaf Spot",
+      "is_healthy": false,
+      "display_name": "Jute \u2014 Cercospora Leaf Spot",
+      "recommendation": "Improve spacing/drainage; treat early lesions with carbendazim or copper oxychloride."
+    },
+    {
+      "id": 9,
+      "raw_name": "Jute_Golden Mosaic",
+      "crop": "Jute",
+      "disease": "Golden Mosaic Virus",
+      "is_healthy": false,
+      "display_name": "Jute \u2014 Golden Mosaic Virus",
+      "recommendation": "Whitefly-transmitted virus. Rogue symptomatic plants and control whiteflies with neem/sticky traps."
+    },
+    {
+      "id": 10,
+      "raw_name": "Jute_Healthy Leaf",
+      "crop": "Jute",
+      "disease": "Healthy",
+      "is_healthy": true,
+      "display_name": "Jute \u2014 Healthy Leaf",
+      "recommendation": "Jute leaves look healthy. Maintain uniform moisture and weed-free rows."
+    },
+    {
+      "id": 11,
+      "raw_name": "Rice_Bacterialblight",
+      "crop": "Rice",
+      "disease": "Bacterial Leaf Blight",
+      "is_healthy": false,
+      "display_name": "Rice \u2014 Bacterial Leaf Blight",
+      "recommendation": "Drain standing water temporarily, avoid excess urea, and prevent leaf injury during high winds."
+    },
+    {
+      "id": 12,
+      "raw_name": "Rice_Blast",
+      "crop": "Rice",
+      "disease": "Rice Blast",
+      "is_healthy": false,
+      "display_name": "Rice \u2014 Rice Blast",
+      "recommendation": "Lower excessive nitrogen, keep bunds weed-free, and spray tricyclazole/isoprothiolane early."
+    },
+    {
+      "id": 13,
+      "raw_name": "Rice_Brownspot",
+      "crop": "Rice",
+      "disease": "Brown Spot",
+      "is_healthy": false,
+      "display_name": "Rice \u2014 Brown Spot",
+      "recommendation": "Often linked to potassium/zinc deficiency and drought stress; balance NPK/Zn and treat seed."
+    },
+    {
+      "id": 14,
+      "raw_name": "Rice_Tungro",
+      "crop": "Rice",
+      "disease": "Tungro Virus",
+      "is_healthy": false,
+      "display_name": "Rice \u2014 Tungro Virus",
+      "recommendation": "Leafhopper vector disease. Rogue stunted yellowing hills and control green leafhoppers promptly."
+    },
+    {
+      "id": 15,
+      "raw_name": "Sugarcane_Healthy",
+      "crop": "Sugarcane",
+      "disease": "Healthy",
+      "is_healthy": true,
+      "display_name": "Sugarcane \u2014 Healthy Leaf",
+      "recommendation": "Sugarcane leaves are clean. Maintain soil moisture and trash mulching."
+    },
+    {
+      "id": 16,
+      "raw_name": "Sugarcane_Mosaic",
+      "crop": "Sugarcane",
+      "disease": "Sugarcane Mosaic Virus",
+      "is_healthy": false,
+      "display_name": "Sugarcane \u2014 Sugarcane Mosaic Virus",
+      "recommendation": "Use virus-free setts next cycle and control aphid vectors along field edges."
+    },
+    {
+      "id": 17,
+      "raw_name": "Sugarcane_RedRot",
+      "crop": "Sugarcane",
+      "disease": "Red Rot",
+      "is_healthy": false,
+      "display_name": "Sugarcane \u2014 Red Rot",
+      "recommendation": "CRITICAL fungal rot. Uproot affected clumps, avoid ratoon on infected blocks, and drain waterlogged areas."
+    },
+    {
+      "id": 18,
+      "raw_name": "Sugarcane_Rust",
+      "crop": "Sugarcane",
+      "disease": "Sugarcane Rust",
+      "is_healthy": false,
+      "display_name": "Sugarcane \u2014 Sugarcane Rust",
+      "recommendation": "Ensure potassium balance and apply mancozeb/triazole only if upper canopy infection escalates."
+    },
+    {
+      "id": 19,
+      "raw_name": "Sugarcane_Yellow",
+      "crop": "Sugarcane",
+      "disease": "Yellow Leaf Disease",
+      "is_healthy": false,
+      "display_name": "Sugarcane \u2014 Yellow Leaf Disease",
+      "recommendation": "Inspect midrib yellowing; select clean seed cane and manage aphid vectors."
+    },
+    {
+      "id": 20,
+      "raw_name": "Wheat_Healthy",
+      "crop": "Wheat",
+      "disease": "Healthy",
+      "is_healthy": true,
+      "display_name": "Wheat \u2014 Healthy Leaf",
+      "recommendation": "Wheat foliage is healthy. Keep monitoring during tillering and heading."
+    },
+    {
+      "id": 21,
+      "raw_name": "Wheat_septoria",
+      "crop": "Wheat",
+      "disease": "Septoria Leaf Blotch",
+      "is_healthy": false,
+      "display_name": "Wheat \u2014 Septoria Leaf Blotch",
+      "recommendation": "Avoid dense canopy wetness; apply protectant/triazole fungicide near flag-leaf emergence if severe."
+    },
+    {
+      "id": 22,
+      "raw_name": "Wheat_stripe_rust",
+      "crop": "Wheat",
+      "disease": "Stripe (Yellow) Rust",
+      "is_healthy": false,
+      "display_name": "Wheat \u2014 Stripe (Yellow) Rust",
+      "recommendation": "Check cool-weather yellow stripes on leaves; treat flag leaf promptly to protect grain fill."
+    }
+  ]
+}

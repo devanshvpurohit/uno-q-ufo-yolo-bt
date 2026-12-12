@@ -1,0 +1,10 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+*.sock
+data/cam_frame.jpg
+data/depth_map.jpg
+data/plant_scan.jpg
+data/plant_upload.jpg
+data/host_status.json
+data/plant_history.json

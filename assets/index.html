@@ -1,0 +1,440 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+  <title>UNO Q Rover Control • Stitch Multi-Screen Cockpit</title>
+  <link rel="stylesheet" href="style.css?v=6" />
+</head>
+<body data-screen="cockpit">
+  <header class="topbar">
+    <div class="brand-row">
+      <div class="brand">
+        <div class="logo-dot"></div>
+        <div>
+          <h1>UNO Q ROVER COMMAND CENTER</h1>
+          <p class="sub">RTSP 270° FPV • 24/7 YOLOX + MiDaS Depth • BLE ESP32 Sensors • ONNX Plant AI • GC9A01A OLED</p>
+        </div>
+      </div>
+
+      <div class="pills">
+        <span id="pill-mode" class="pill blue">MANUAL</span>
+        <span id="pill-cam" class="pill warn">CAM: --</span>
+        <span id="pill-tft" class="pill">OLED: MANUAL VIDEO</span>
+        <span id="pill-bt" class="pill warn">BT: DISCONNECTED</span>
+        <span id="pill-env" class="pill">BLE ENV: WAIT ESP32</span>
+        <span id="pill-plant" class="pill">PLANT: STANDBY</span>
+        <button id="btn-estop" class="btn danger sm" type="button">E-STOP (Space)</button>
+      </div>
+    </div>
+
+    <nav class="screen-tabs" id="screen-tabs" aria-label="Dashboard Screens">
+      <button class="tab-btn active" data-tab="cockpit" type="button">1. Robot Cockpit</button>
+      <button class="tab-btn" data-tab="vision" type="button">2. Vision AI</button>
+      <button class="tab-btn" data-tab="navigation" type="button">3. Navigation</button>
+      <button class="tab-btn" data-tab="agriculture" type="button">4. Agriculture</button>
+      <button class="tab-btn" data-tab="sensors" type="button">5. Sensor Hub</button>
+      <button class="tab-btn" data-tab="diagnostics" type="button">6. System Diagnostics</button>
+      <button class="tab-btn" data-tab="all" type="button">All Panels</button>
+    </nav>
+  </header>
+
+  <main class="grid">
+    <!-- Live Camera FPV + YOLO (Cockpit, Vision, Navigation, All) -->
+    <section class="card video-card" data-screens="cockpit vision navigation all">
+      <div class="card-head">
+        <h2>RC UFO Live FPV + YOLO <span id="cam-stats" class="muted">(270° rotated)</span></h2>
+        <div class="row-actions">
+          <button id="btn-mode" class="btn primary sm" type="button">Switch to AUTO-PILOT</button>
+          <span id="oled-gate-pill" class="pill ok">OLED CAM: LIVE</span>
+        </div>
+      </div>
+
+      <div class="video-wrap">
+        <img id="fpv-img" src="/video" alt="RC UFO Rotated Live Stream" />
+      </div>
+
+      <div class="ctrl-strip">
+        <div class="rot-group">
+          <span class="lbl">Cam Rot:</span>
+          <button class="btn xs rot-btn" data-rot="0" type="button">0°</button>
+          <button class="btn xs rot-btn" data-rot="90" type="button">90°</button>
+          <button class="btn xs rot-btn" data-rot="180" type="button">180°</button>
+          <button class="btn xs rot-btn active" data-rot="270" type="button">270°</button>
+        </div>
+        <div class="rot-group">
+          <span class="lbl">OLED Align:</span>
+          <button class="btn xs align-btn active" data-align="0" type="button">0°</button>
+          <button class="btn xs align-btn" data-align="-45" type="button">-45°</button>
+          <button class="btn xs align-btn" data-align="45" type="button">+45°</button>
+          <button class="btn xs align-btn" data-align="-90" type="button">-90°</button>
+        </div>
+        <label class="toggle-chip">
+          <input type="checkbox" id="chk-dither" checked />
+          <span>Bayer Dither</span>
+        </label>
+        <label class="toggle-chip">
+          <input type="checkbox" id="chk-yolo" checked />
+          <span>YOLO 24/7</span>
+        </label>
+        <label class="toggle-chip">
+          <input type="checkbox" id="chk-depth" checked />
+          <span>MiDaS Depth</span>
+        </label>
+      </div>
+    </section>
+
+    <!-- Robot Cockpit: Drive Pad + OLED Message Banner + Quick Summary -->
+    <section class="card drive-card" data-screens="cockpit diagnostics all">
+      <div class="card-head">
+        <h2>HC-05 Car Drive &amp; OLED D3 Control</h2>
+        <span id="car-byte" class="pill mono">TX: S</span>
+      </div>
+
+      <div class="dpad">
+        <div></div>
+        <button class="dpad-btn" data-cmd="forward" type="button">▲ FWD (F)</button>
+        <div></div>
+        <button class="dpad-btn" data-cmd="left" type="button">◀ LEFT (L)</button>
+        <button class="dpad-btn stop" data-cmd="stop" type="button">■ STOP (S)</button>
+        <button class="dpad-btn" data-cmd="right" type="button">RIGHT (R) ▶</button>
+        <div></div>
+        <button class="dpad-btn" data-cmd="backward" type="button">▼ BACK (B)</button>
+        <div></div>
+      </div>
+
+      <div class="oled-msg-box">
+        <div class="card-head">
+          <span class="sub-head">Round OLED Banner (D3 Button / Web)</span>
+          <span id="oled-msg-pill" class="pill mono">NONE</span>
+        </div>
+        <form id="oled-msg-form" class="inline-form">
+          <input id="inp-oled-msg" type="text" maxlength="26" placeholder="Message for 240×240 round OLED (max 26 chars)..." />
+          <button class="btn primary sm" type="submit">Send</button>
+          <button id="btn-oled-clear" class="btn sm" type="button">Clear</button>
+        </form>
+        <div class="row-actions">
+          <button class="btn xs msg-quick" data-msg="FIELD OK - READY" type="button">FIELD OK</button>
+          <button class="btn xs msg-quick" data-msg="PLANT SCAN ACTIVE" type="button">PLANT SCAN</button>
+          <button class="btn xs msg-quick" data-msg="CHECK SOIL &amp; TEMP" type="button">CHECK SOIL</button>
+          <button class="btn xs msg-quick" data-msg="RETURN TO BASE" type="button">RTB</button>
+          <span id="d3-meta" class="mono small muted">D3 button cycles messages • Video shown in MANUAL only</span>
+        </div>
+      </div>
+
+      <div class="hint mono">Keys: W/A/S/D or Arrows to drive • Space = Stop • MCU SW hold ≥0.65s = Auto-Pilot</div>
+    </section>
+
+    <!-- Vision AI: Detections & Track Config -->
+    <section class="card telem-card" data-screens="cockpit vision diagnostics all">
+      <div class="card-head">
+        <h2>Vision AI • YOLOX 24/7</h2>
+        <span id="vision-ms" class="mono muted">YOLO -- ms</span>
+      </div>
+
+      <div class="sub-head">Live Detections (<span id="det-count">0</span>)</div>
+      <div id="det-chips" class="det-chips">
+        <span class="muted">No objects detected</span>
+      </div>
+
+      <form id="cam-form" class="inline-form">
+        <label>RTSP</label>
+        <input id="inp-rtsp" type="text" value="rtsp://192.168.1.1:7070/webcam" />
+        <label>Track</label>
+        <input id="inp-target" type="text" value="person" title="COCO label or 'any'" style="max-width:95px" />
+        <label>Conf</label>
+        <input id="inp-conf" type="number" min="0.1" max="0.95" step="0.05" value="0.28" style="max-width:70px" />
+        <button class="btn sm" type="submit">Apply</button>
+      </form>
+    </section>
+
+    <!-- Enhanced Navigation Automation System -->
+    <section class="card nav-card" data-screens="navigation vision cockpit all">
+      <div class="card-head">
+        <h2>Navigation Automation &amp; Route Planner <span id="nav-phase-badge" class="pill mono">IDLE</span></h2>
+        <div class="row-actions">
+          <button class="btn xs nav-mode-btn active" data-navmode="manual" type="button">MANUAL</button>
+          <button class="btn xs nav-mode-btn" data-navmode="yolo" type="button">YOLO FOLLOW</button>
+          <button class="btn xs nav-mode-btn" data-navmode="autopilot" type="button">AUTO-PILOT (MiDaS)</button>
+          <button class="btn xs nav-mode-btn" data-navmode="route" type="button">ROUTE PATROL</button>
+        </div>
+      </div>
+
+      <div class="nav-grid nav-grid-3">
+        <!-- Col 1: MiDaS Spatial Clearance -->
+        <div class="nav-col">
+          <div class="card-head">
+            <span class="sub-head">MiDaS Depth Map &amp; 5-Sector Radar</span>
+            <span id="depth-ms" class="muted mono">-- ms</span>
+          </div>
+          <div class="depth-box">
+            <img id="depth-img" src="/depth" alt="MiDaS Depth Heatmap" />
+            <div class="depth-bars" id="depth-bars">
+              <div class="dbar"><span>FL</span><i id="db-0"></i></div>
+              <div class="dbar"><span>L</span><i id="db-1"></i></div>
+              <div class="dbar"><span>CTR</span><i id="db-2"></i></div>
+              <div class="dbar"><span>R</span><i id="db-3"></i></div>
+              <div class="dbar"><span>FR</span><i id="db-4"></i></div>
+            </div>
+          </div>
+          <div id="nav-radar-meta" class="mono small muted">Best Corridor: FORWARD • Wall Trap: Clear • Stuck Recoveries: 0</div>
+
+          <div class="nav-tune-box">
+            <div class="sub-head">Auto-Pilot Behavior Tuning</div>
+            <div class="tune-row">
+              <label>Avoid Sensitivity <span id="lbl-avoid-val" class="mono">0.66</span></label>
+              <input id="rng-avoid-thresh" type="range" min="0.45" max="0.88" step="0.02" value="0.66" />
+            </div>
+            <div class="row-actions">
+              <label class="small muted">Target Absent:</label>
+              <select id="sel-roam-mode" style="max-width:160px">
+                <option value="roam">Roam Open Corridors</option>
+                <option value="hold">Hold &amp; Scan in Place</option>
+              </select>
+              <label class="small muted">Unstick (s):</label>
+              <input id="inp-unstick-sec" type="number" min="0.8" max="3.0" step="0.1" value="1.35" style="max-width:68px" />
+              <button id="btn-nav-tune" class="btn xs" type="button">Save Tune</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Col 2: Presets, Progress & Playback -->
+        <div class="nav-col">
+          <div class="sub-head">Patrol Presets &amp; Live Playback</div>
+          <div class="row-actions">
+            <button class="btn sm preset-btn" data-preset="square" type="button">Square Patrol</button>
+            <button class="btn sm preset-btn" data-preset="perimeter" type="button">Wide Perimeter</button>
+            <button class="btn sm preset-btn" data-preset="plant_scout" type="button">Plant Scout</button>
+            <button class="btn sm preset-btn" data-preset="scan360" type="button">360° Scan</button>
+            <button class="btn sm preset-btn" data-preset="sweep" type="button">Room Sweep</button>
+            <button class="btn sm preset-btn" data-preset="slalom" type="button">Slalom</button>
+          </div>
+          <div class="row-actions">
+            <button id="btn-route-run" class="btn primary sm" type="button">▶ Run Route</button>
+            <button id="btn-route-pause" class="btn sm" type="button">⏸ Pause</button>
+            <button id="btn-route-stop" class="btn danger sm" type="button">■ Stop</button>
+            <button id="btn-route-rec" class="btn sm" type="button">● Record</button>
+          </div>
+          <div class="row-actions">
+            <label class="toggle-chip"><input type="checkbox" id="chk-route-loop" checked /><span>Loop Route</span></label>
+            <label class="toggle-chip"><input type="checkbox" id="chk-route-avoid" checked /><span>Depth Obstacle Guard</span></label>
+          </div>
+
+          <div class="progress-card">
+            <div class="card-head">
+              <span class="mono small" id="route-prog-label">Route Idle (0s)</span>
+              <span class="mono small" id="route-prog-pct">0%</span>
+            </div>
+            <div class="soil-bar-wrap"><div id="route-prog-bar" class="route-bar"></div></div>
+          </div>
+
+          <div id="nav-meta" class="mono small muted">Auto-Pilot alternates left/right escape on stall, yields to MiDaS proximity, and locks onto targets.</div>
+        </div>
+
+        <!-- Col 3: Interactive Waypoint Sequence -->
+        <div class="nav-col">
+          <div class="card-head">
+            <span class="sub-head">Waypoints (<span id="route-count">0</span> legs)</span>
+            <span id="route-dur-total" class="mono small muted">0.0s total</span>
+          </div>
+          <div id="route-list" class="route-list mono small"></div>
+          <div class="inline-form">
+            <select id="sel-leg-cmd" style="max-width:110px">
+              <option value="forward">FWD (F)</option>
+              <option value="left">LEFT (L)</option>
+              <option value="right">RIGHT (R)</option>
+              <option value="backward">BACK (B)</option>
+              <option value="stop">PAUSE (S)</option>
+            </select>
+            <input id="inp-leg-dur" type="number" min="0.2" max="15" step="0.1" value="1.0" style="max-width:72px" />
+            <button id="btn-leg-add" class="btn sm" type="button">+ Add Leg</button>
+            <button id="btn-leg-clear" class="btn sm" type="button">Clear</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Agriculture: 53-Class Plant Health AI -->
+    <section id="plant-card" class="card plant-card" data-screens="agriculture all">
+      <div class="card-head">
+        <h2>Agriculture • Plant Classification &amp; Health AI <span id="plant-verdict-pill" class="pill blue">READY (53 CLASSES)</span></h2>
+        <div class="row-actions">
+          <select id="sel-plant-pack" style="max-width:175px">
+            <option value="all">All 11 Crops (53 classes)</option>
+            <option value="frey">Crop Health Pack A (30)</option>
+            <option value="agrivision">AgriVision Pack B (23)</option>
+          </select>
+          <label class="toggle-chip">
+            <input type="checkbox" id="chk-plant-watch" />
+            <span>Auto Watch (3s)</span>
+          </label>
+          <button id="btn-plant-scan" class="btn primary sm" type="button">Scan Live Plant</button>
+          <label class="btn sm" style="cursor:pointer">
+            Upload Leaf
+            <input id="inp-plant-file" type="file" accept="image/*" style="display:none" />
+          </label>
+        </div>
+      </div>
+
+      <div class="plant-grid">
+        <div class="plant-snap-wrap">
+          <img id="plant-img" src="/plant_snap" alt="Plant AI Annotated Snapshot" />
+        </div>
+        <div class="plant-info">
+          <div class="plant-banner" id="plant-banner">
+            <div>
+              <div class="lbl">Detected Plant</div>
+              <div id="plant-name" class="metric-val">Standby</div>
+            </div>
+            <div>
+              <div class="lbl">Health Verdict</div>
+              <div id="plant-verdict" class="plant-verdict wait">WAIT</div>
+            </div>
+            <div>
+              <div class="lbl">Confidence</div>
+              <div id="plant-conf" class="metric-val">--%</div>
+            </div>
+          </div>
+          <div id="plant-cond" class="mono small">Condition: Ready to classify Banana, Cauliflower, Chilli, Groundnut, Radish, Corn, Cotton, Jute, Rice, Sugarcane, Wheat + Foliage</div>
+          <div id="plant-rec" class="plant-rec small">Point camera at a crop leaf or upload a photo to classify plant species and GOOD / BAD condition.</div>
+          <div class="card-head" style="margin-top:4px">
+            <div class="sub-head">Recent Field Scans (<span id="plant-hist-cnt">0</span>)</div>
+            <button id="btn-plant-clear" class="btn xs" type="button">Clear Log</button>
+          </div>
+          <div id="plant-hist" class="route-list mono small">
+            <span class="muted">No plant scans logged yet</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Sensor Hub: ESP32 Bluetooth BLE Only + DHT11 + HW-103 Soil -->
+    <section class="card sensor-card" data-screens="sensors agriculture all">
+      <div class="card-head">
+        <h2>Sensor Hub • ESP32 Bluetooth BLE Only (DHT11 + HW-103 Soil) <span id="sensor-link-badge" class="pill mono">BLE STANDBY (ONLY BLUETOOTH)</span></h2>
+        <div class="row-actions">
+          <span id="sensor-meta" class="mono small muted">Waiting for ESP32 BLE beacon (or USB Serial calibration)</span>
+        </div>
+      </div>
+
+      <div class="sensor-grid">
+        <div class="metric-tile">
+          <div class="lbl">Temperature (DHT11 • GPIO 4)</div>
+          <div id="val-temp" class="metric-val">-- °C</div>
+          <div id="val-hi" class="mono small muted">Heat Index: -- °C</div>
+        </div>
+        <div class="metric-tile">
+          <div class="lbl">Relative Humidity</div>
+          <div id="val-hum" class="metric-val">-- %</div>
+          <div id="val-dht-st" class="mono small muted">Sensor: waiting</div>
+        </div>
+        <div class="metric-tile">
+          <div class="lbl">Soil Moisture (HW-103 • GPIO 34) <span id="val-soil-badge" class="pill mono">--</span></div>
+          <div id="val-soil-pct" class="metric-val">-- %</div>
+          <div class="soil-bar-wrap"><div id="val-soil-bar" class="soil-bar"></div></div>
+        </div>
+        <div class="metric-tile">
+          <div class="lbl">HW-103 Raw ADC &amp; Calibration</div>
+          <div id="val-soil-raw" class="metric-val">ADC --</div>
+          <div class="row-actions">
+            <button id="btn-cal-dry" class="btn xs" type="button">Set Dry</button>
+            <button id="btn-cal-wet" class="btn xs" type="button">Set Wet</button>
+          </div>
+        </div>
+      </div>
+
+      <form id="sensor-form" class="inline-form">
+        <label class="toggle-chip">
+          <input type="checkbox" id="chk-ble-sensors" checked />
+          <span>ESP32 Bluetooth BLE Receiver</span>
+        </label>
+        <label>Dry ADC</label>
+        <input id="inp-soil-dry" type="number" min="0" max="4095" value="0" style="max-width:74px" title="0 = ESP32 default (3850)" />
+        <label>Wet ADC</label>
+        <input id="inp-soil-wet" type="number" min="0" max="4095" value="0" style="max-width:74px" title="0 = ESP32 default (1400)" />
+        <label>Dry Alert %</label>
+        <input id="inp-soil-alert" type="number" min="5" max="95" value="30" style="max-width:65px" />
+        <button class="btn sm" type="submit">Save BLE Sensor Cfg</button>
+      </form>
+    </section>
+
+    <!-- Rover AI Co-Pilot (Local Qwen3.5 LLM / Ollama) -->
+    <section id="llm-card" class="card llm-card" data-screens="cockpit agriculture diagnostics all">
+      <div class="card-head">
+        <h2>Rover AI Advisor (Local LLM • Qwen3.5-0.8B)</h2>
+        <div class="row-actions">
+          <span id="llm-model-badge" class="pill mono">LLM: STANDBY</span>
+          <span id="llm-meta" class="mono small muted">Ask about live camera, navigation, BLE sensors, or crop health</span>
+        </div>
+      </div>
+
+      <form id="llm-form" class="inline-form">
+        <input id="inp-llm-q" type="text" placeholder="Ask the rover AI (e.g. Summarize robot health, crop condition, and BLE sensors)..." />
+        <button id="btn-llm-run" class="btn primary sm" type="submit">Ask Rover AI</button>
+      </form>
+
+      <div class="row-actions">
+        <button class="btn xs llm-quick" data-q="Summarize live camera, Bluetooth car, navigation mode, and ESP32 BLE sensors." type="button">System Summary</button>
+        <button class="btn xs llm-quick" data-q="Based on latest Plant AI verdict and ESP32 soil/temp BLE telemetry, what agricultural action is recommended?" type="button">Crop &amp; Soil Advice</button>
+        <button class="btn xs llm-quick" data-q="Check MiDaS depth sectors, obstacle safety, and active route/navigation state." type="button">Nav Safety Check</button>
+      </div>
+
+      <pre id="llm-reply" class="llm-reply mono small">Click "Ask Rover AI" or pick a quick prompt to analyze live robot telemetry with the local Qwen3.5 LLM.</pre>
+    </section>
+
+    <!-- System Diagnostics: BT HC-05 + Hardware Joystick + MCU OLED Fit/Align -->
+    <section class="card diag-card" data-screens="diagnostics all">
+      <div class="card-head">
+        <h2>System Diagnostics • HC-05 Bluetooth, MCU Joystick &amp; GC9A01A OLED</h2>
+        <div class="row-actions">
+          <button class="btn xs fit-btn active" data-fit="fit" type="button">OLED Fill Circle</button>
+          <button class="btn xs fit-btn" data-fit="contain" type="button">OLED Full Frame</button>
+        </div>
+      </div>
+
+      <div class="diag-grid">
+        <div class="bt-box">
+          <div class="sub-head">Bluetooth Classic Drive (HC-05 / SPP)</div>
+          <div class="bt-row">
+            <select id="bt-select">
+              <option value="">Select paired / scanned device...</option>
+            </select>
+            <button id="btn-scan-bt" class="btn sm" type="button">Scan BT</button>
+          </div>
+          <div class="bt-row">
+            <input id="inp-bt-target" type="text" value="HC-05" placeholder="HC-05, MAC, or /dev/rfcomm0" />
+            <input id="inp-bt-pin" type="text" value="1234" placeholder="PIN" style="max-width:65px" />
+            <button id="btn-bt-conn" class="btn primary sm" type="button">Connect</button>
+            <button id="btn-bt-disc" class="btn sm" type="button">Drop</button>
+          </div>
+          <div id="bt-error" class="muted small"></div>
+        </div>
+
+        <div class="joy-split">
+          <div class="joy-pad">
+            <div class="joy-cross-h"></div>
+            <div class="joy-cross-v"></div>
+            <div id="joy-dot" class="joy-dot"></div>
+          </div>
+          <div class="joy-info">
+            <div class="sub-head">Hardware Joystick &amp; OLED Bridge</div>
+            <div id="joy-raw" class="mono small">X:2048 Y:2048 SW:0</div>
+            <div id="tft-meta" class="mono small muted">OLED Flush: -- ms | Wire: -- B</div>
+            <div class="joy-btns">
+              <button class="btn xs" data-joy="zero" type="button">Zero</button>
+              <button class="btn xs" data-joy="flip_x" type="button">Flip X</button>
+              <button class="btn xs" data-joy="flip_y" type="button">Flip Y</button>
+              <button class="btn xs" data-joy="swap_xy" type="button">Swap XY</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="libs/socket.io.min.js"></script>
+  <script src="libs/arduino.js"></script>
+  <script src="app.js?v=6"></script>
+</body>
+</html>
