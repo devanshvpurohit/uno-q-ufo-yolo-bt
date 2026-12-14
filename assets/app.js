@@ -10,11 +10,366 @@
   let sensorCfgDirty = false;
   let navCfgDirty = false;
   let lastSoilRaw = 0;
+  let lastSensorSeq = -1;
+  const sensorTrend = []; // Real packets received in this session (never invented)
+  let lastRxTs = 0;
   let plantBusy = false;
   let llmBusy = false;
   let lastPlantScans = -1;
   let plantHistSig = "";
+  let lastD3Count = -1;
+  let d3PendingToast = false;
+  let lastD3LlmAt = "";
+  let d3ToastTimer = null;
+  let ttsEnabled = localStorage.getItem("unoq_tts") !== "0";
+  let surdasMode = localStorage.getItem("unoq_surdas") === "1";
+  let lastLlmStatus = "STANDBY";
+  let lastSpokenLlmAt = "";
+  let lastSurdasObsTs = 0;
+  let lastSurdasSceneTs = 0;
+  let lastSurdasPlantSig = "";
+  let lowBwMode = false;
   let activeScreen = localStorage.getItem("unoq_screen") || "cockpit";
+  let activeLang = localStorage.getItem("unoq_lang") || "en";
+  let liteMode = localStorage.getItem("unoq_lite_mode") === "1";
+
+  const I18N = {
+    en: {
+      tab_cockpit: "Home & Drive", tab_vision: "2. Vision AI", tab_nav: "Auto Drive & Map",
+      tab_agri: "Crop Health", tab_sensors: "Soil & Weather", tab_diag: "Connections",
+      tab_all: "All Panels", estop: "E-STOP (Space)", ask_llm: "Ask Rover AI",
+      scan_plant: "Scan Live Plant", good: "GOOD", bad: "BAD", no_plant: "NO_PLANT",
+      oled_cam: "OLED CAM: LIVE", oled_midas: "OLED: MIDAS DEPTH", oled_off: "OLED: HUD ONLY",
+      hdr_nav: "Navigation Automation & Route Planner", hdr_llm: "Rover AI Advisor (Local LLM • Qwen3.5-0.8B)",
+      mode_manual: "MANUAL", mode_yolo: "YOLO FOLLOW", mode_auto: "AUTO-PILOT (MiDaS)", mode_route: "ROUTE PATROL",
+      nav_mem_hdr: "Navigation Memory (Click to Set Goal)",
+      q_sys: "System Summary", q_crop: "Crop & Soil Advice", q_nav: "Nav Safety Check",
+      lite_on: "FARMER MODE: ON", lite_off: "FARMER MODE: OFF",
+      hero_scan_t: "Check Crop Health", hero_scan_d: "Scan leaf & check disease",
+      hero_ai_t: "Ask AI (TWS Voice)", hero_ai_d: "Hear advice in your language",
+      hero_auto_t: "Auto Patrol", hero_soil_lbl: "Field Soil & Air",
+      note_cam: "Live view from your rover. Tap 'Switch to AUTO-PILOT' to let it drive safely.",
+      note_drive: "Tap and hold arrows (or use WASD / Joystick) to drive. Spacebar stops immediately.",
+      note_nav: "Pick Manual to drive yourself, or Auto-Pilot to let the rover avoid obstacles.",
+      note_plant: "Point the rover camera at a leaf and tap Scan Live Plant for a simple health check.",
+    },
+    hi: {
+      tab_cockpit: "होम और ड्राइव", tab_vision: "2. विज़न AI", tab_nav: "ऑटो ड्राइव और मैप",
+      tab_agri: "फसल स्वास्थ्य", tab_sensors: "मिट्टी और मौसम", tab_diag: "कनेक्शन",
+      tab_all: "सभी पैनल", estop: "इमरजेंसी स्टॉप", ask_llm: "रोवर AI से पूछें",
+      scan_plant: "पौधा स्कैन करें", good: "अच्छा (GOOD)", bad: "खराब (BAD)", no_plant: "पौधा नहीं",
+      oled_cam: "OLED: लाइव कैमरा", oled_midas: "OLED: MiDaS डेप्थ", oled_off: "OLED: केवल HUD",
+      hdr_nav: "नेविगेशन ऑटोमेशन और रूट प्लानर", hdr_llm: "रोवर AI सलाहकार (Qwen3.5 LLM)",
+      mode_manual: "मैनुअल", mode_yolo: "YOLO फॉलो", mode_auto: "ऑटो-पायलट (MiDaS)", mode_route: "रूट पेट्रोल",
+      nav_mem_hdr: "नेविगेशन मेमोरी (लक्ष्य सेट करने के लिए क्लिक करें)",
+      q_sys: "सिस्टम सारांश", q_crop: "फसल और मिट्टी सलाह", q_nav: "नेविगेशन सुरक्षा जांच",
+      lite_on: "किसान मोड: चालू", lite_off: "किसान मोड: बंद",
+      hero_scan_t: "फसल जांचें", hero_scan_d: "पत्ता स्कैन करें और रोग देखें",
+      hero_ai_t: "AI से पूछें (TWS आवाज़)", hero_ai_d: "अपनी भाषा में सलाह सुनें",
+      hero_auto_t: "ऑटो पेट्रोल", hero_soil_lbl: "खेत की मिट्टी और हवा",
+      note_cam: "रोवर का लाइव कैमरा। गोल स्क्रीन पर देखने के लिए OLED CAM दबाएं।",
+      note_drive: "चलाने के लिए तीर दबाकर रखें (या WASD / जॉयस्टिक)। स्पेसबार से तुरंत रुकें।",
+      note_nav: "खुद चलाने के लिए मैनुअल चुनें, या बाधाओं से बचने के लिए ऑटो-पायलट चुनें।",
+      note_plant: "पत्ते की ओर कैमरा करें और जांच के लिए 'पौधा स्कैन करें' दबाएं।",
+    },
+    te: {
+      tab_cockpit: "హోమ్ & డ్రైవ్", tab_vision: "2. విజన్ AI", tab_nav: "ఆటో డ్రైవ్ & మ్యాప్",
+      tab_agri: "పంట ఆరోగ్యం", tab_sensors: "నేల & వాతావరణం", tab_diag: "కనెక్షన్లు",
+      tab_all: "అన్ని ప్యానెల్స్", estop: "అత్యవసర స్టాప్", ask_llm: "రోవర్ AI ని అడగండి",
+      scan_plant: "మొక్కను స్కాన్ చేయండి", good: "బాగుంది (GOOD)", bad: "చెడిపోయింది (BAD)", no_plant: "మొక్క లేదు",
+      oled_cam: "OLED: లైవ్ కెమెరా", oled_midas: "OLED: MiDaS డెప్త్", oled_off: "OLED: HUD మాత్రమే",
+      hdr_nav: "నావిగేషన్ ఆటోమేషన్ & రూట్ ప్లానర్", hdr_llm: "రోవర్ AI సలహాదారు (Qwen3.5 LLM)",
+      mode_manual: "మాన్యువల్", mode_yolo: "YOLO ఫాలో", mode_auto: "ఆటో-పైలట్ (MiDaS)", mode_route: "రూట్ పెట్రోల్",
+      nav_mem_hdr: "నావిగేషన్ మెమరీ (లక్ష్యాన్ని సెట్ చేయడానికి క్లిక్ చేయండి)",
+      q_sys: "సిస్టమ్ సారాంశం", q_crop: "పంట & నేల సలహా", q_nav: "నావిగేషన్ భద్రత తనిఖీ",
+      lite_on: "రైతు మోడ్: ఆన్", lite_off: "రైతు మోడ్: ఆఫ్",
+      hero_scan_t: "పంటను తనిఖీ చేయండి", hero_scan_d: "ఆకు స్కాన్ చేసి వ్యాధి చూడండి",
+      hero_ai_t: "AI ని అడగండి (TWS వాయిస్)", hero_ai_d: "మీ భాషలో సలహా వినండి",
+      hero_auto_t: "ఆటో పెట్రోల్", hero_soil_lbl: "నేల & గాలి స్థితి",
+      note_cam: "రోవర్ లైవ్ కెమెరా. గుండ్రని స్క్రీన్‌పై చూడటానికి OLED CAM నొక్కండి.",
+      note_drive: "నడపడానికి బాణాలు నొక్కి పట్టుకోండి (లేదా WASD / జాయ్‌స్టిక్). స్పేస్‌బార్‌తో ఆపండి.",
+      note_nav: "మీరే నడపడానికి మాన్యువల్ ఎంచుకోండి, లేదా ఆటో-పైలట్ ఎంచుకోండి.",
+      note_plant: "ఆకు వైపు కెమెరా ఉంచి 'మొక్కను స్కాన్ చేయండి' నొక్కండి.",
+    },
+    kn: {
+      tab_cockpit: "ಹೋಮ್ & ಡ್ರೈವ್", tab_vision: "2. ವಿಷನ್ AI", tab_nav: "ಆಟೋ ಡ್ರೈವ್ & ಮ್ಯಾಪ್",
+      tab_agri: "ಬೆಳೆ ಆರೋಗ್ಯ", tab_sensors: "ಮಣ್ಣು & ಹವಾಮಾನ", tab_diag: "ಸಂಪರ್ಕಗಳು",
+      tab_all: "ಎಲ್ಲಾ ಪ್ಯಾನೆಲ್‌ಗಳು", estop: "ತುರ್ತು ನಿಲುಗಡೆ", ask_llm: "ರೋವರ್ AI ಕೇಳಿ",
+      scan_plant: "ಸಸ್ಯ ಸ್ಕ್ಯಾನ್ ಮಾಡಿ", good: "ಉತ್ತಮ (GOOD)", bad: "ಹಾನಿ (BAD)", no_plant: "ಸಸ್ಯ ಇಲ್ಲ",
+      oled_cam: "OLED: ಲೈವ್ ಕ್ಯಾಮೆರಾ", oled_midas: "OLED: MiDaS ಡೆಪ್ತ್", oled_off: "OLED: HUD ಮಾತ್ರ",
+      hdr_nav: "ನ್ಯಾವಿಗೇಶನ್ ಆಟೋಮೇಷನ್ ಮತ್ತು ರೂಟ್ ಪ್ಲಾನರ್", hdr_llm: "ರೋವರ್ AI ಸಲಹೆಗಾರ (Qwen3.5 LLM)",
+      mode_manual: "ಮ್ಯಾನ್ಯುವಲ್", mode_yolo: "YOLO ಫಾಲೋ", mode_auto: "ಆಟೋ-ಪೈಲಟ್ (MiDaS)", mode_route: "ರೂಟ್ ಪೆಟ್ರೋಲ್",
+      nav_mem_hdr: "ನ್ಯಾವಿಗೇಶನ್ ಮೆಮೊರಿ (ಗುರಿ ಹೊಂದಿಸಲು ಕ್ಲಿಕ್ ಮಾಡಿ)",
+      q_sys: "ಸಿಸ್ಟಮ್ ಸಾರಾಂಶ", q_crop: "ಬೆಳೆ ಮತ್ತು ಮಣ್ಣಿನ ಸಲಹೆ", q_nav: "ನ್ಯಾವಿಗೇಶನ್ ಸುರಕ್ಷತೆ ಪರಿಶೀಲನೆ",
+      lite_on: "ರೈತ ಮೋಡ್: ಆನ್", lite_off: "ರೈತ ಮೋಡ್: ಆಫ್",
+      hero_scan_t: "ಬೆಳೆ ಪರೀಕ್ಷಿಸಿ", hero_scan_d: "ಎಲೆ ಸ್ಕ್ಯಾನ್ ಮಾಡಿ ರೋಗ ನೋಡಿ",
+      hero_ai_t: "AI ಕೇಳಿ (TWS ಧ್ವನಿ)", hero_ai_d: "ನಿಮ್ಮ ಭಾಷೆಯಲ್ಲಿ ಸಲಹೆ ಕೇಳಿ",
+      hero_auto_t: "ಆಟೋ ಪೆಟ್ರೋಲ್", hero_soil_lbl: "ಮಣ್ಣು ಮತ್ತು ಹವಾಮಾನ",
+      note_cam: "ರೋವರ್ ಲೈವ್ ಕ್ಯಾಮೆರಾ. ವೃತ್ತಾಕಾರದ ಪರದೆಯಲ್ಲಿ ನೋಡಲು OLED CAM ಒತ್ತಿರಿ.",
+      note_drive: "ಚಲಿಸಲು ಬಾಣಗಳನ್ನು ಒತ್ತಿ ಹಿಡಿಯಿರಿ (ಅಥವಾ WASD / ಜಾಯ್‌ಸ್ಟಿಕ್). ಸ್ಪೇಸ್‌ಬಾರ್ ನಿಲ್ಲಿಸುತ್ತದೆ.",
+      note_nav: "ನೀವೇ ಚಲಾಯಿಸಲು ಮ್ಯಾನ್ಯುವಲ್ ಆಯ್ಕೆಮಾಡಿ, ಅಥವಾ ಆಟೋ-ಪೈಲಟ್ ಆಯ್ಕೆಮಾಡಿ.",
+      note_plant: "ಎಲೆಯ ಕಡೆಗೆ ಕ್ಯಾಮೆರಾ ಹಿಡಿದು 'ಸಸ್ಯ ಸ್ಕ್ಯಾನ್ ಮಾಡಿ' ಒತ್ತಿರಿ.",
+    },
+  };
+
+  const SPEECH_LOCALE = { en: "en-IN", hi: "hi-IN", te: "te-IN", kn: "kn-IN" };
+  const AI_THINKING_SPEECH = {
+    en: "AI is thinking. Analyzing rover telemetry and crop health.",
+    hi: "एआई सोच रहा है। रोवर और फसल की जानकारी की जांच हो रही है।",
+    te: "ఏఐ ఆలోచిస్తోంది. రోవర్ మరియు పంట సమాచారాన్ని పరిశీలిస్తోంది.",
+    kn: "ಎಐ ಯೋಚಿಸುತ್ತಿದೆ. ರೋವರ್ ಮತ್ತು ಬೆಳೆ ಮಾಹಿತಿಯನ್ನು ಪರಿಶೀಲಿಸುತ್ತಿದೆ.",
+  };
+
+  let twsAudioCtx = null;
+  let cachedVoices = [];
+  function refreshTwsVoices() {
+    try {
+      if (typeof window !== "undefined" && "speechSynthesis" in window && window.speechSynthesis.getVoices) {
+        cachedVoices = window.speechSynthesis.getVoices() || [];
+      }
+    } catch (_e) {}
+  }
+  refreshTwsVoices();
+  if (typeof window !== "undefined" && "speechSynthesis" in window) {
+    try { window.speechSynthesis.onvoiceschanged = refreshTwsVoices; } catch (_e) {}
+  }
+
+  function unlockTwsAudio() {
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (AC && !twsAudioCtx) twsAudioCtx = new AC();
+      if (twsAudioCtx && twsAudioCtx.state === "suspended") twsAudioCtx.resume();
+    } catch (_e) {}
+    refreshTwsVoices();
+  }
+  window.addEventListener("pointerdown", unlockTwsAudio, { once: true, passive: true });
+  window.addEventListener("keydown", unlockTwsAudio, { once: true, passive: true });
+
+  function playTwsChime(isReady, panVal = 0.0) {
+    if (!ttsEnabled) return;
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      if (!twsAudioCtx) twsAudioCtx = new AC();
+      if (twsAudioCtx.state === "suspended") twsAudioCtx.resume();
+      const now = twsAudioCtx.currentTime;
+      const freqs = isReady ? [587.33, 880.0] : [440.0, 523.25];
+      let dest = twsAudioCtx.destination;
+      if (panVal !== 0.0 && typeof twsAudioCtx.createStereoPanner === "function") {
+        const panner = twsAudioCtx.createStereoPanner();
+        panner.pan.setValueAtTime(Math.max(-1, Math.min(1, panVal)), now);
+        panner.connect(twsAudioCtx.destination);
+        dest = panner;
+      }
+      freqs.forEach((f, idx) => {
+        const osc = twsAudioCtx.createOscillator();
+        const gain = twsAudioCtx.createGain();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(f, now + idx * 0.11);
+        gain.gain.setValueAtTime(0.001, now + idx * 0.11);
+        gain.gain.exponentialRampToValueAtTime(0.12, now + idx * 0.11 + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.11 + 0.18);
+        osc.connect(gain);
+        gain.connect(dest);
+        osc.start(now + idx * 0.11);
+        osc.stop(now + idx * 0.11 + 0.2);
+      });
+    } catch (_e) {}
+  }
+
+  let speakTimer = null;
+  function speakMotherTongue(text, langCode, isReady = false, fallbackEn = "", panVal = 0.0) {
+    if (!ttsEnabled || !text || typeof window === "undefined") return;
+    playTwsChime(isReady, panVal);
+    if (!("speechSynthesis" in window)) return;
+    try {
+      const synth = window.speechSynthesis;
+      if (speakTimer) { clearTimeout(speakTimer); speakTimer = null; }
+      if (synth.speaking || synth.pending) synth.cancel();
+      refreshTwsVoices();
+
+      const stripMd = (s) => String(s || "")
+        .replace(/\[.*?\]/g, " ")
+        .replace(/[*_`#>]+/g, " ")
+        .replace(/(\d+)\s*kPa/gi, "$1 k p a")
+        .replace(/(\d+)\s*°C/gi, "$1 degrees")
+        .replace(/(\d+)\s*%/g, "$1 percent")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 300);
+
+      let cleanTxt = stripMd(text);
+      const loc = SPEECH_LOCALE[langCode] || "en-IN";
+      const prefix = loc.split("-")[0].toLowerCase();
+      const nativeMatch = cachedVoices.find((v) => v.lang && v.lang.toLowerCase() === loc.toLowerCase())
+        || cachedVoices.find((v) => v.lang && v.lang.toLowerCase().startsWith(prefix));
+      const enMatch = cachedVoices.find((v) => v.lang && v.lang.toLowerCase() === "en-in")
+        || cachedVoices.find((v) => v.lang && v.lang.toLowerCase().startsWith("en"));
+
+      let chosenVoice = nativeMatch;
+      let chosenLang = nativeMatch ? nativeMatch.lang : loc;
+      const hasNonAscii = /[^\x00-\x7F]/.test(cleanTxt);
+      if (!nativeMatch && prefix !== "en" && hasNonAscii) {
+        const fb = stripMd(fallbackEn || AI_THINKING_SPEECH.en);
+        if (fb) cleanTxt = fb;
+        chosenVoice = enMatch || null;
+        chosenLang = enMatch ? enMatch.lang : "en-IN";
+      } else if (!chosenVoice && enMatch && !hasNonAscii) {
+        chosenVoice = enMatch;
+        chosenLang = enMatch.lang;
+      }
+
+      const utter = new SpeechSynthesisUtterance(cleanTxt);
+      utter.lang = chosenLang;
+      if (chosenVoice) utter.voice = chosenVoice;
+      utter.rate = 1.0;
+      const pill = $("tts-speaking-pill");
+      utter.onstart = () => {
+        if (pill) {
+          pill.textContent = `🔊 TWS: ${chosenLang}`;
+          pill.style.display = "inline-flex";
+        }
+      };
+      utter.onend = () => { if (pill) pill.style.display = "none"; };
+      utter.onerror = () => { if (pill) pill.style.display = "none"; };
+      speakTimer = setTimeout(() => {
+        try { synth.speak(utter); } catch (_e) {}
+      }, 70);
+    } catch (_e) {
+      // Ignore browser autoplay/speech synthesis restrictions
+    }
+  }
+
+  function applyTtsState(flag) {
+    ttsEnabled = !!flag;
+    localStorage.setItem("unoq_tts", ttsEnabled ? "1" : "0");
+    const btn = $("btn-tts-toggle");
+    if (btn) {
+      btn.classList.toggle("is-on", ttsEnabled);
+      btn.textContent = ttsEnabled ? "TWS VOICE: ON" : "TWS VOICE: OFF";
+    }
+    if (!ttsEnabled && typeof window !== "undefined" && "speechSynthesis" in window) {
+      try { window.speechSynthesis.cancel(); } catch (_e) {}
+      if ($("tts-speaking-pill")) $("tts-speaking-pill").style.display = "none";
+    }
+  }
+  if ($("btn-tts-toggle")) {
+    $("btn-tts-toggle").addEventListener("click", () => {
+      unlockTwsAudio();
+      applyTtsState(!ttsEnabled);
+      if (ttsEnabled) speakMotherTongue(AI_THINKING_SPEECH[activeLang] || AI_THINKING_SPEECH.en, activeLang, true, AI_THINKING_SPEECH.en);
+    });
+  }
+  if ($("btn-tts-test")) {
+    $("btn-tts-test").addEventListener("click", () => {
+      unlockTwsAudio();
+      speakMotherTongue(AI_THINKING_SPEECH[activeLang] || AI_THINKING_SPEECH.en, activeLang, true, AI_THINKING_SPEECH.en);
+    });
+  }
+  if ($("btn-tts-speak-reply")) {
+    $("btn-tts-speak-reply").addEventListener("click", () => {
+      unlockTwsAudio();
+      const txt = ($("llm-reply") && $("llm-reply").textContent) || "";
+      if (txt) speakMotherTongue(txt, activeLang, true, txt);
+    });
+  }
+  applyTtsState(ttsEnabled);
+
+  const FARM_GUARD_CLASSES = new Set([
+    "person", "cow", "horse", "sheep", "dog", "cat", "bird",
+    "elephant", "bear", "zebra", "giraffe", "bicycle", "motorcycle", "car", "truck",
+  ]);
+  const FARM_GUARD_MSG = {
+    en: (lbl, side) => `Alert! ${lbl} approaching ${side} of your farm!`,
+    hi: (lbl, side) => `सावधान! खेत के पास ${lbl} आ रहा है!`,
+    te: (lbl, side) => `హెచ్చరిక! పొలం దగ్గరకు ${lbl} వస్తోంది!`,
+    kn: (lbl, side) => `ಎಚ್ಚರಿಕೆ! ಹೊಲದ ಹತ್ತಿರ ${lbl} ಬರುತ್ತಿದೆ!`,
+  };
+  const FARM_PROX_MSG = {
+    en: (side) => `Alert! Movement approaching ${side} of your farm!`,
+    hi: (side) => `सावधान! खेत के पास कोई आ रहा है!`,
+    te: (side) => `హెచ్చరిక! పొలం దగ్గరకు ఏదో వస్తోంది!`,
+    kn: (side) => `ಎಚ್ಚರಿಕೆ! ಹೊಲದ ಹತ್ತಿರ ಏನೋ ಬರುತ್ತಿದೆ!`,
+  };
+
+  function applySurdasMode(flag) {
+    surdasMode = !!flag;
+    localStorage.setItem("unoq_surdas", surdasMode ? "1" : "0");
+    document.body.classList.toggle("surdas-mode", surdasMode);
+    const btn = $("btn-surdas-mode");
+    if (btn) {
+      btn.classList.toggle("is-on", surdasMode);
+      btn.textContent = surdasMode ? "🚨 FARM GUARD: ON" : "🚨 FARM GUARD: OFF";
+    }
+    if (surdasMode && !ttsEnabled) applyTtsState(true);
+  }
+  if ($("btn-surdas-mode")) {
+    $("btn-surdas-mode").addEventListener("click", () => {
+      unlockTwsAudio();
+      applySurdasMode(!surdasMode);
+      if (surdasMode) {
+        speakMotherTongue(
+          "Farm Guard enabled. You will be alerted when animals or people approach your farm.",
+          activeLang,
+          true,
+          "Farm Guard enabled."
+        );
+      }
+    });
+  }
+  if ($("btn-low-bw")) {
+    $("btn-low-bw").addEventListener("click", () => apiPost("/api/config", { low_bw_mode: !lowBwMode }));
+  }
+  applySurdasMode(surdasMode);
+
+  if ($("btn-hero-scan")) {
+    $("btn-hero-scan").addEventListener("click", () => {
+      unlockTwsAudio();
+      applyScreen("agriculture");
+      if ($("btn-plant-scan")) $("btn-plant-scan").click();
+    });
+  }
+  if ($("btn-hero-ai")) {
+    $("btn-hero-ai").addEventListener("click", () => {
+      unlockTwsAudio();
+      speakMotherTongue(AI_THINKING_SPEECH[activeLang] || AI_THINKING_SPEECH.en, activeLang, false);
+      apiPost("/api/llm", {
+        question: "Give simple farmer advice based on current crop health, soil moisture, VPD, and rover status.",
+        lang: activeLang,
+        async: true,
+      });
+    });
+  }
+  if ($("btn-hero-auto")) {
+    $("btn-hero-auto").addEventListener("click", () => {
+      if ($("btn-mode")) $("btn-mode").click();
+    });
+  }
+
+  function tr(key) {
+    return (I18N[activeLang] && I18N[activeLang][key]) || I18N.en[key] || key;
+  }
+
+  function applyLang(lang) {
+    activeLang = I18N[lang] ? lang : "en";
+    localStorage.setItem("unoq_lang", activeLang);
+    if ($("sel-lang")) $("sel-lang").value = activeLang;
+    document.querySelectorAll("[data-i18n]").forEach((el) => {
+      el.textContent = tr(el.dataset.i18n);
+    });
+    if ($("btn-estop")) $("btn-estop").textContent = tr("estop");
+    if ($("btn-lite-mode")) $("btn-lite-mode").textContent = tr(liteMode ? "lite_on" : "lite_off");
+    if ($("btn-llm-run") && !$("btn-llm-run").disabled) $("btn-llm-run").textContent = tr("ask_llm");
+    if ($("btn-plant-scan") && !$("btn-plant-scan").disabled) $("btn-plant-scan").textContent = tr("scan_plant");
+  }
+
+  if ($("sel-lang")) {
+    $("sel-lang").addEventListener("change", (ev) => {
+      applyLang(ev.target.value);
+      apiPost("/api/config", { lang: activeLang });
+    });
+  }
+  applyLang(activeLang);
 
   async function apiPost(path, body) {
     try {
@@ -35,6 +390,16 @@
     el.className = `pill ${cls}`;
   }
 
+  function showD3Toast(text, isReady) {
+    const el = $("d3-toast");
+    if (!el) return;
+    el.textContent = text;
+    el.classList.toggle("ready", !!isReady);
+    el.classList.add("visible");
+    if (d3ToastTimer) clearTimeout(d3ToastTimer);
+    d3ToastTimer = setTimeout(() => el.classList.remove("visible"), isReady ? 6000 : 4500);
+  }
+
   function applyScreen(tab) {
     activeScreen = tab || "cockpit";
     localStorage.setItem("unoq_screen", activeScreen);
@@ -51,10 +416,50 @@
   document.querySelectorAll(".tab-btn").forEach((btn) => {
     btn.addEventListener("click", () => applyScreen(btn.dataset.tab));
   });
+  document.querySelectorAll(".collapse-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const card = btn.closest(".card");
+      if (!card) return;
+      const collapsed = card.classList.toggle("collapsed");
+      btn.textContent = collapsed ? "▶" : "▼";
+    });
+  });
   applyScreen(activeScreen);
+
+  function applyLiteMode(flag) {
+    liteMode = !!flag;
+    localStorage.setItem("unoq_lite_mode", liteMode ? "1" : "0");
+    document.body.classList.toggle("lite-mode", liteMode);
+    const btn = $("btn-lite-mode");
+    if (btn) {
+      btn.classList.toggle("is-lite", liteMode);
+      btn.textContent = tr(liteMode ? "lite_on" : "lite_off");
+    }
+    if (liteMode && (activeScreen === "vision" || activeScreen === "all")) {
+      applyScreen("cockpit");
+    }
+  }
+  if ($("btn-lite-mode")) {
+    $("btn-lite-mode").addEventListener("click", () => applyLiteMode(!liteMode));
+  }
+  applyLiteMode(liteMode);
+
+  function updateClock() {
+    if ($("clock-live")) {
+      $("clock-live").textContent = new Date().toLocaleTimeString([], { hour12: false });
+    }
+    if ($("conn-banner")) {
+      const lost = lastRxTs > 0 && (Date.now() - lastRxTs) > 4000;
+      $("conn-banner").classList.toggle("visible", lost);
+    }
+  }
+  setInterval(updateClock, 1000);
+  updateClock();
 
   function renderState(s) {
     if (!s || !s.ok) return;
+    lastRxTs = Date.now();
+    if ($("conn-banner")) $("conn-banner").classList.remove("visible");
 
     const nav = s.nav || {};
     const dmode = nav.drive_mode || (s.auto_mode ? "autopilot" : "manual");
@@ -65,6 +470,7 @@
       dmode === "route" ? "warn" : (isAuto ? "ok" : "blue")
     );
     $("btn-mode").textContent = isAuto ? "Switch to MANUAL" : "Switch to AUTO-PILOT";
+    if ($("drive-speed-pill")) $("drive-speed-pill").textContent = `${nav.speed_pct ?? 100}%`;
 
     const cam = s.camera || {};
     setPill(
@@ -74,25 +480,65 @@
     );
 
     const cfg = s.config || {};
-    $("cam-stats").textContent = `(${cfg.rotation ?? 270}° • ${cam.source || "rtsp"} • ${cam.size?.[0] || 0}×${cam.size?.[1] || 0})`;
+    lowBwMode = Boolean(s.low_bw_mode || cfg.low_bw_mode);
+    if ($("btn-low-bw")) {
+      $("btn-low-bw").classList.toggle("is-on", lowBwMode);
+      $("btn-low-bw").textContent = lowBwMode ? `5G SLICE: ON (${s.bw_saved_pct || 93}% SAVED)` : "5G SLICE: OFF";
+    }
+    $("cam-stats").textContent = `${cfg.rotation ?? 270}° • ${cam.size?.[0] || 0}×${cam.size?.[1] || 0}`;
 
     const tft = s.tft || {};
+    const hostOk = Boolean(s.host_connected);
+    setPill(
+      $("pill-unoq"),
+      hostOk && tft.connected ? "UNO Q: ONLINE" : (hostOk ? "UNO Q: NO MCU" : "UNO Q: HOST OFF"),
+      hostOk && tft.connected ? "ok" : "warn"
+    );
+    if ($("side-link-st")) $("side-link-st").textContent = "LIVE (:7000)";
+    if ($("side-host-st")) $("side-host-st").textContent = hostOk ? "ACTIVE" : "OFFLINE";
+    if ($("side-mcu-st")) $("side-mcu-st").textContent = tft.connected ? `${tft.fps ?? 0} FPS` : "WAIT";
+
+    const visOn = cfg.yolo_enabled !== false;
+    setPill(
+      $("pill-yolo"),
+      visOn ? `YOLO: ${s.vision?.yolo_ms != null ? s.vision.yolo_ms + "ms" : "READY"}` : "YOLO: OFF",
+      visOn && cam.status === "CONNECTED" ? "ok" : (visOn ? "blue" : "")
+    );
     const videoLiveOnOled = tft.video_active !== false && dmode === "manual";
+    const midasLiveOnOled = Boolean(tft.midas_active) || dmode === "autopilot";
     setPill(
       $("pill-tft"),
-      videoLiveOnOled ? `OLED: ${tft.fps ?? 0} FPS (VIDEO)` : `OLED: AUTO HUD (CAM OFF)`,
-      videoLiveOnOled ? (tft.connected ? "ok" : "blue") : "warn"
+      videoLiveOnOled ? `OLED: ${tft.fps ?? 0} FPS (VIDEO)` : (midasLiveOnOled ? `OLED: ${tft.fps ?? 0} FPS (MIDAS)` : `OLED: AUTO HUD (CAM OFF)`),
+      (videoLiveOnOled || midasLiveOnOled) ? (tft.connected ? "ok" : "blue") : "warn"
     );
     setPill(
       $("oled-gate-pill"),
-      videoLiveOnOled ? "OLED CAM: LIVE (MANUAL)" : "OLED CAM: OFF (AUTO)",
-      videoLiveOnOled ? "ok" : "warn"
+      videoLiveOnOled ? tr("oled_cam") : (midasLiveOnOled ? tr("oled_midas") : tr("oled_off")),
+      videoLiveOnOled ? "ok" : (midasLiveOnOled ? "blue" : "warn")
     );
     $("tft-meta").textContent = `OLED Flush: ${tft.flush_ms ?? 0}ms | Wire: ${tft.wire_bytes ?? 0}B | Bad: ${tft.bad_frames ?? 0}`;
 
     const customMsg = (tft.message || "").trim();
     setPill($("oled-msg-pill"), customMsg || "NONE", customMsg ? "blue" : "");
-    $("d3-meta").textContent = `D3 Count: ${tft.d3_count ?? 0} • Video shown in MANUAL mode only`;
+    const d3Count = Number(tft.d3_count ?? 0);
+    $("d3-meta").textContent = `D3 Count: ${d3Count} • Video in MANUAL • MiDaS in AUTOPILOT`;
+    if (lastD3Count < 0) {
+      lastD3Count = d3Count;
+      lastD3LlmAt = (s.llm && s.llm.updated_at) || "";
+    } else if (d3Count > lastD3Count) {
+      lastD3Count = d3Count;
+      d3PendingToast = true;
+      showD3Toast("AI button is pressed — Running Rover AI...", false);
+    }
+    if (d3PendingToast) {
+      $("d3-meta").textContent = `AI button is pressed • D3 Count: ${d3Count}`;
+    }
+    if (d3PendingToast && s.llm && s.llm.updated_at && s.llm.updated_at !== lastD3LlmAt && s.llm.status !== "THINKING") {
+      lastD3LlmAt = s.llm.updated_at;
+      d3PendingToast = false;
+      const snip = String(s.llm.reply || "Ready").replace(/\s+/g, " ").slice(0, 100);
+      showD3Toast(`D3 AI Reply: ${snip}`, true);
+    }
 
     const bt = s.bt || {};
     setPill(
@@ -154,6 +600,27 @@
           return `<span class="chip${tgt}">${d.label} ${pct}%</span>`;
         })
         .join("");
+      if (surdasMode && (Date.now() - lastSurdasSceneTs) > 5500) {
+        const intruder = dets.find((d) => {
+          const c = Number(d.confidence || 0);
+          const pct = c > 1 ? c : c * 100;
+          return pct >= 35 && FARM_GUARD_CLASSES.has(String(d.label || "").toLowerCase());
+        }) || dets.find((d) => {
+          const c = Number(d.confidence || 0);
+          return (c > 1 ? c : c * 100) >= 50;
+        });
+        if (intruder && intruder.label) {
+          lastSurdasSceneTs = Date.now();
+          const cx = Number(intruder.cx != null ? intruder.cx : 0.5);
+          const side = cx < 0.38 ? "left" : (cx > 0.62 ? "right" : "front");
+          const pan = cx < 0.38 ? -0.85 : (cx > 0.62 ? 0.85 : 0.0);
+          const lbl = String(intruder.label);
+          const fn = FARM_GUARD_MSG[activeLang] || FARM_GUARD_MSG.en;
+          const msg = fn(lbl, side);
+          showD3Toast(`🚨 FARM GUARD: ${lbl.toUpperCase()} approaching (${side})!`, false);
+          speakMotherTongue(msg, activeLang, false, FARM_GUARD_MSG.en(lbl, side), pan);
+        }
+      }
     }
 
     const j = s.joystick || {};
@@ -219,8 +686,24 @@
       bar.style.background = v >= 0.72 ? "#ef4444" : (v >= 0.52 ? "#f59e0b" : "#22c55e");
     });
     $("depth-ms").textContent = depth.ready ? `${depth.ms ?? "--"} ms • ${String(depth.best_dir || "fwd").toUpperCase()}` : (depth.error || "MiDaS loading...");
+    const bdir = String(depth.best_dir || "forward");
     $("nav-radar-meta").textContent =
-      `Best Corridor: ${String(depth.best_dir || "forward").toUpperCase()} • Wall Trap: ${depth.wall_trap ? "YES" : "Clear"} • Recoveries: ${nav.stuck_recoveries ?? 0}`;
+      `Best: ${bdir.toUpperCase()} • Wall Trap: ${depth.wall_trap ? "YES" : "Clear"} • Speed: ${nav.speed_pct ?? 100}% • Escapes: ${nav.stuck_recoveries ?? 0}`;
+    if (surdasMode && (Number(depth.near_center || 0) >= 0.72 || Number(depth.near_left || 0) >= 0.78 || Number(depth.near_right || 0) >= 0.78)) {
+      const nowMs = Date.now();
+      if ((nowMs - lastSurdasObsTs) > 5000 && (nowMs - lastSurdasSceneTs) > 2500) {
+        lastSurdasObsTs = nowMs;
+        const nl = Number(depth.near_left || 0);
+        const nr = Number(depth.near_right || 0);
+        const side = nl > nr + 0.08 ? "left" : (nr > nl + 0.08 ? "right" : "front");
+        const pan = side === "left" ? -0.85 : (side === "right" ? 0.85 : 0.0);
+        const msgFn = FARM_PROX_MSG[activeLang] || FARM_PROX_MSG.en;
+        showD3Toast(`🚨 FARM GUARD: Approach detected (${side})!`, false);
+        speakMotherTongue(msgFn(side), activeLang, false, FARM_PROX_MSG.en(side), pan);
+      }
+    }
+
+    renderNavMemory(nav.memory || {}, nav.speed_pct ?? 100);
 
     const steps = Array.isArray(nav.route_steps) ? nav.route_steps : [];
     const activeIdx = dmode === "route" ? Number(nav.route_idx ?? -1) : -1;
@@ -300,6 +783,18 @@
       : "Heat Index: -- °C";
     $("val-hum").textContent = online && sn.dht_ok && sn.hum != null ? `${Number(sn.hum).toFixed(1)} %` : "-- %";
     $("val-dht-st").textContent = online ? (sn.dht_ok ? "DHT11: OK" : "DHT11: reading...") : "DHT11: waiting";
+    if ($("val-vpd")) {
+      $("val-vpd").textContent = (online && sn.vpd_kpa != null) ? `${Number(sn.vpd_kpa).toFixed(2)} kPa` : "-- kPa";
+    }
+    if ($("hero-soil-val")) {
+      if (!online) {
+        $("hero-soil-val").textContent = "Waiting for ESP32 sensor...";
+      } else {
+        const sLabel = sn.soil_dry ? "Needs Water!" : "Good";
+        const tTxt = hasTemp ? ` • ${Number(sn.temp_c).toFixed(0)}°C` : "";
+        $("hero-soil-val").textContent = `Soil: ${soilPct}% (${sLabel})${tTxt}`;
+      }
+    }
 
     $("val-soil-pct").textContent = online ? `${soilPct} %` : "-- %";
     $("val-soil-bar").style.width = `${online ? soilPct : 0}%`;
@@ -310,12 +805,77 @@
       online ? (sn.soil_dry ? "warn" : "ok") : ""
     );
 
+    // Update Temp & Humidity SVG radial gauges
+    const circ = 113.1;
+    if ($("g-temp-arc")) {
+      const tf = hasTemp ? Math.max(0, Math.min(1, Number(sn.temp_c) / 50.0)) : 0;
+      $("g-temp-arc").setAttribute("stroke-dashoffset", String((circ * (1 - tf)).toFixed(1)));
+    }
+    if ($("g-hum-arc")) {
+      const hf = (online && sn.dht_ok && sn.hum != null) ? Math.max(0, Math.min(1, Number(sn.hum) / 100.0)) : 0;
+      $("g-hum-arc").setAttribute("stroke-dashoffset", String((circ * (1 - hf)).toFixed(1)));
+    }
+
+    // Record ONLY real live BLE packets received in this session
+    if (online && Number(sn.seq ?? -1) !== lastSensorSeq) {
+      lastSensorSeq = Number(sn.seq ?? 0);
+      sensorTrend.push({
+        t: hasTemp ? Number(sn.temp_c) : null,
+        h: (sn.dht_ok && sn.hum != null) ? Number(sn.hum) : null,
+        s: soilPct,
+      });
+      if (sensorTrend.length > 36) sensorTrend.shift();
+      drawSensorChart();
+    } else if (sensorTrend.length === 0) {
+      drawSensorChart();
+    }
+
     if (!sensorCfgDirty) {
       $("inp-soil-dry").value = sn.soil_dry_raw ?? 0;
       $("inp-soil-wet").value = sn.soil_wet_raw ?? 0;
       $("inp-soil-alert").value = sn.soil_alert_pct ?? 30;
       $("chk-ble-sensors").checked = sn.ble_sensors !== false;
     }
+  }
+
+  function drawSensorChart() {
+    const cvs = $("sensor-chart");
+    if (!cvs) return;
+    const ctx = cvs.getContext("2d");
+    const w = cvs.width;
+    const h = cvs.height;
+    ctx.fillStyle = "#080B0E";
+    ctx.fillRect(0, 0, w, h);
+
+    if (sensorTrend.length < 2) {
+      ctx.fillStyle = "#84939F";
+      ctx.font = "11px monospace";
+      ctx.fillText(
+        sensorTrend.length === 0 ? "Waiting for live ESP32 BLE telemetry packets..." : "1 packet received — awaiting next BLE frame...",
+        12,
+        h / 2 + 4
+      );
+      if ($("sensor-hist-meta")) $("sensor-hist-meta").textContent = `${sensorTrend.length} real samples`;
+      return;
+    }
+
+    if ($("sensor-hist-meta")) $("sensor-hist-meta").textContent = `${sensorTrend.length} real BLE packets`;
+    const drawSeries = (vals, maxVal, color) => {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      let started = false;
+      vals.forEach((v, i) => {
+        if (v == null) return;
+        const x = (i / Math.max(1, vals.length - 1)) * (w - 16) + 8;
+        const y = h - 8 - Math.max(0, Math.min(1, v / maxVal)) * (h - 16);
+        if (!started) { ctx.moveTo(x, y); started = true; } else { ctx.lineTo(x, y); }
+      });
+      if (started) ctx.stroke();
+    };
+    drawSeries(sensorTrend.map((p) => p.t), 50, "#00D4FF");
+    drawSeries(sensorTrend.map((p) => p.h), 100, "#A3E635");
+    drawSeries(sensorTrend.map((p) => p.s), 100, "#FFB020");
   }
 
   function renderLlm(llm) {
@@ -330,7 +890,7 @@
       cls
     );
     $("btn-llm-run").disabled = thinking;
-    $("btn-llm-run").textContent = thinking ? "Thinking..." : "Ask Rover AI";
+    $("btn-llm-run").textContent = thinking ? "Thinking..." : tr("ask_llm");
     if (llm.updated_at || llm.error) {
       const latTxt = llm.latency_ms != null ? ` • ${llm.latency_ms}ms` : "";
       $("llm-meta").textContent = llm.error
@@ -340,26 +900,131 @@
     if (!thinking && llm.reply) {
       $("llm-reply").textContent = llm.reply;
     }
+    if (thinking && lastLlmStatus !== "THINKING") {
+      speakMotherTongue(AI_THINKING_SPEECH[llm.lang || activeLang] || AI_THINKING_SPEECH.en, llm.lang || activeLang, false, AI_THINKING_SPEECH.en);
+    } else if (!thinking && llm.reply && llm.updated_at && llm.updated_at !== lastSpokenLlmAt) {
+      if (lastLlmStatus === "THINKING") {
+        speakMotherTongue(llm.reply, llm.lang || activeLang, true, llm.speech_en || "");
+      }
+      lastSpokenLlmAt = llm.updated_at;
+    }
+    lastLlmStatus = st;
+  }
+
+  function renderNavMemory(mem, speedPct) {
+    const cvs = $("nav-map");
+    if (!cvs) return;
+    const ctx = cvs.getContext("2d");
+    const sz = Number(mem.grid_size || 25);
+    const cellPx = cvs.width / sz;
+    ctx.fillStyle = "#050a14";
+    ctx.fillRect(0, 0, cvs.width, cvs.height);
+
+    ctx.strokeStyle = "#0f1c30";
+    ctx.lineWidth = 0.5;
+    for (let i = 0; i <= sz; i += 5) {
+      ctx.beginPath(); ctx.moveTo(i * cellPx, 0); ctx.lineTo(i * cellPx, cvs.height); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(0, i * cellPx); ctx.lineTo(cvs.width, i * cellPx); ctx.stroke();
+    }
+
+    (mem.visited || []).forEach(([gx, gy]) => {
+      ctx.fillStyle = "rgba(56, 189, 248, 0.28)";
+      ctx.fillRect(gx * cellPx, (sz - 1 - gy) * cellPx, cellPx, cellPx);
+    });
+    const hColors = {
+      HEALTHY: "rgba(34, 197, 94, 0.85)",
+      WATER_STRESS: "rgba(245, 158, 11, 0.88)",
+      DISEASE_RISK: "rgba(239, 68, 68, 0.90)",
+      HEAT_WARNING: "rgba(251, 146, 60, 0.85)",
+    };
+    (mem.health_cells || []).forEach((hc) => {
+      ctx.fillStyle = hColors[hc.status] || "rgba(34, 197, 94, 0.7)";
+      ctx.fillRect(Number(hc.x) * cellPx, (sz - 1 - Number(hc.y)) * cellPx, cellPx, cellPx);
+    });
+    (mem.blocked || []).forEach(([gx, gy]) => {
+      ctx.fillStyle = "rgba(239, 68, 68, 0.72)";
+      ctx.fillRect(gx * cellPx, (sz - 1 - gy) * cellPx, cellPx, cellPx);
+    });
+
+    const goal = mem.goal || {};
+    if (goal.active) {
+      const cx = (Number(goal.x) + 0.5) * cellPx;
+      const cy = (sz - 0.5 - Number(goal.y)) * cellPx;
+      ctx.strokeStyle = goal.reached ? "#22c55e" : "#f59e0b";
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(cx, cy, cellPx * 0.9, 0, Math.PI * 2); ctx.stroke();
+    }
+
+    const pose = mem.pose || { x: 12, y: 12, heading_deg: 0 };
+    const rx = (Number(pose.x) + 0.5) * cellPx;
+    const ry = (sz - 0.5 - Number(pose.y)) * cellPx;
+    const rad = (Number(pose.heading_deg || 0) * Math.PI) / 180;
+    ctx.fillStyle = "#22c55e";
+    ctx.beginPath(); ctx.arc(rx, ry, Math.max(4, cellPx * 0.65), 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = "#ffffff";
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(rx, ry);
+    ctx.lineTo(rx + Math.sin(rad) * cellPx * 1.4, ry - Math.cos(rad) * cellPx * 1.4);
+    ctx.stroke();
+
+    if ($("nav-mem-stats")) $("nav-mem-stats").textContent = `Visited: ${mem.visited_count ?? 1} • Blocked: ${mem.blocked_count ?? 0}`;
+    if ($("nav-goal-stats")) {
+      $("nav-goal-stats").textContent = goal.active
+        ? `Goal: (${Number(goal.x).toFixed(0)},${Number(goal.y).toFixed(0)}) ${goal.reached ? "REACHED" : `${goal.dist ?? "--"}u`}`
+        : "Goal: None";
+    }
+    if ($("nav-prog-ok")) {
+      $("nav-prog-ok").textContent = `Motion: ${mem.progress_ok === false ? "STALL" : "OK"} • Speed: ${speedPct}%`;
+    }
+    const hcList = Array.isArray(mem.health_cells) ? mem.health_cells : [];
+    const ws = mem.water_saved_pct != null ? `${mem.water_saved_pct}%` : "--%";
+    if ($("nav-farm-meta")) {
+      $("nav-farm-meta").textContent = `Farm Map: ${hcList.length} scans • Water Saved: ${ws}`;
+    }
+    if ($("val-water-saved")) {
+      $("val-water-saved").textContent = ws;
+    }
   }
 
   function renderPlant(pl) {
     if (!pl) return;
     const v = String(pl.verdict || "WAIT").toUpperCase();
-    const plantName = pl.plant || "Standby";
+    const plantName = pl.has_plant ? (pl.plant || "Crop") : "Standby";
     const conf = Number(pl.confidence || 0);
     const pillCls = v === "GOOD" ? "ok" : (v === "BAD" ? "bad" : (pl.ready ? "blue" : "warn"));
 
-    setPill($("pill-plant"), pl.has_plant ? `${plantName.toUpperCase()}: ${v} (${conf}%)` : "PLANT: STANDBY", pillCls);
-    setPill($("plant-verdict-pill"), pl.has_plant ? `${v} • ${conf}%` : (pl.ready ? `READY (${pl.num_classes || 53} CLASSES)` : "LOADING ONNX..."), pillCls);
+    setPill($("pill-plant"), pl.has_plant ? `${plantName.toUpperCase()}: ${v} (${conf}%)` : "CROP: STANDBY", pillCls);
+    setPill($("plant-verdict-pill"), pl.has_plant ? `${v} • ${conf}%` : (pl.ready ? "READY (11 CROPS / 53 CLASSES)" : "LOADING ONNX..."), pillCls);
 
     $("plant-name").textContent = plantName;
     const pv = $("plant-verdict");
-    pv.textContent = v;
+    pv.textContent = pl.verdict_label || tr(v.toLowerCase()) || v;
     pv.className = `plant-verdict ${v === "GOOD" ? "good" : (v === "BAD" ? "bad" : "wait")}`;
     $("plant-conf").textContent = pl.has_plant ? `${conf}%` : "--%";
     const msTxt = pl.scan_ms != null ? ` • ${pl.scan_ms}ms` : "";
-    $("plant-cond").textContent = `Condition: ${pl.condition || "--"}${msTxt}`;
+    const sevTxt = (pl.has_plant && pl.severity_pct != null) ? ` • Severity: ${pl.severity_pct}% (${pl.severity_tier || "NONE"})` : "";
+    $("plant-cond").textContent = `Condition: ${pl.condition || "--"}${sevTxt}${msTxt}`;
     $("plant-rec").textContent = pl.error || pl.recommendation || "";
+    if ($("causal-label")) $("causal-label").textContent = pl.causal_label || "Standby";
+    if ($("causal-action")) $("causal-action").textContent = pl.causal_action || "Scan a crop leaf for diagnosis";
+    if ($("hero-causal-val")) {
+      $("hero-causal-val").textContent = pl.has_plant
+        ? `${pl.causal_label || pl.verdict}: ${pl.condition || ""} • ${pl.causal_action || ""}`
+        : "Tap Check Crop Health to diagnose";
+    }
+    if (surdasMode && pl.has_plant) {
+      const sig = `${pl.verdict}:${pl.plant}:${pl.condition}:${pl.causal_code}`;
+      if (sig !== lastSurdasPlantSig) {
+        lastSurdasPlantSig = sig;
+        const msg = `${pl.plant || "Crop"} ${pl.condition || pl.verdict}. ${pl.causal_action || ""}`;
+        speakMotherTongue(msg, activeLang, true, msg);
+      }
+    }
+    if ($("causal-box")) {
+      const cc = String(pl.causal_code || "");
+      $("causal-box").className = `causal-box ${cc === "HEALTHY" ? "ok" : (cc === "DISEASE_RISK" ? "bad" : ((cc === "WATER_STRESS" || cc === "HEAT_WARNING") ? "warn" : ""))}`;
+    }
     $("chk-plant-watch").checked = Boolean(pl.watch);
     if (pl.pack) $("sel-plant-pack").value = pl.pack;
 
@@ -383,7 +1048,7 @@
           const el = document.createElement("span");
           el.className = "route-leg";
           el.style.borderColor = item.verdict === "GOOD" ? "rgba(34,197,94,0.55)" : (item.verdict === "BAD" ? "rgba(239,68,68,0.55)" : "var(--border)");
-          el.textContent = `[${item.time || ""}] ${item.plant}: ${item.verdict} (${item.confidence}%) — ${item.condition}`;
+          el.textContent = `[${item.time || ""}] ${item.plant || "Crop"}: ${item.verdict} (${item.confidence}%) — ${item.condition || ""}`;
           box.appendChild(el);
         });
       }
@@ -434,15 +1099,35 @@
     });
   });
 
-  // Auto / Manual & E-STOP
+  // Auto / Manual & Honest Confirmed E-STOP
   $("btn-mode").addEventListener("click", () => {
     const isAuto = !$("pill-mode").textContent.startsWith("MANUAL");
     apiPost("/api/nav/mode", { mode: isAuto ? "manual" : "autopilot" });
   });
-  $("btn-estop").addEventListener("click", () => {
-    stopHoldDrive();
-    apiPost("/api/car/command", { command: "stop" });
-  });
+
+  async function triggerEstop() {
+    stopHoldDrive(false);
+    const btn = $("btn-estop");
+    btn.classList.remove("confirmed");
+    btn.classList.add("pending");
+    btn.textContent = "STOPPING...";
+    const res = await apiPost("/api/car/command", { command: "stop" });
+    btn.classList.remove("pending");
+    if (res && (res.ok || res.command === "stop")) {
+      btn.classList.add("confirmed");
+      btn.textContent = "STOPPED ✓";
+      setTimeout(() => {
+        btn.classList.remove("confirmed");
+        btn.textContent = tr("estop");
+      }, 1200);
+    } else {
+      btn.textContent = "E-STOP ERR";
+      setTimeout(() => {
+        btn.textContent = tr("estop");
+      }, 1500);
+    }
+  }
+  $("btn-estop").addEventListener("click", triggerEstop);
 
   // Navigation Mode, Tuning & Route Planner Controls
   document.querySelectorAll(".nav-mode-btn").forEach((btn) => {
@@ -483,7 +1168,24 @@
     ]);
     apiPost("/api/nav/route", { steps: next });
   });
-  $("btn-leg-clear").addEventListener("click", () => apiPost("/api/nav/route", { steps: [] }));
+  $("btn-leg-clear").addEventListener("click", () => {
+    if (window.confirm("Clear all route waypoints?")) apiPost("/api/nav/route", { steps: [] });
+  });
+
+  if ($("nav-map")) {
+    $("nav-map").addEventListener("click", (ev) => {
+      const rect = $("nav-map").getBoundingClientRect();
+      const gx = Math.max(0, Math.min(24, Math.floor(((ev.clientX - rect.left) / rect.width) * 25)));
+      const gy = Math.max(0, Math.min(24, 24 - Math.floor(((ev.clientY - rect.top) / rect.height) * 25)));
+      apiPost("/api/nav/goal", { x: gx, y: gy });
+    });
+  }
+  if ($("btn-goal-clear")) $("btn-goal-clear").addEventListener("click", () => apiPost("/api/nav/goal", { clear: true }));
+  if ($("btn-mem-reset")) {
+    $("btn-mem-reset").addEventListener("click", () => {
+      if (window.confirm("Reset Navigation Memory map?")) apiPost("/api/nav/memory/clear", {});
+    });
+  }
 
   // Bluetooth Controls
   $("bt-select").addEventListener("change", () => {
@@ -552,6 +1254,11 @@
   const isTypingTarget = (ev) => ["INPUT", "TEXTAREA", "SELECT"].includes((ev.target && ev.target.tagName) || "");
   window.addEventListener("keydown", (ev) => {
     if (ev.repeat || isTypingTarget(ev)) return;
+    if (ev.key === " ") {
+      ev.preventDefault();
+      triggerEstop();
+      return;
+    }
     const cmd = KEY_MAP[ev.key.toLowerCase()];
     if (cmd) {
       ev.preventDefault();
@@ -608,7 +1315,7 @@
     $("llm-reply").textContent = "Querying local Qwen3.5 LLM with live telemetry...";
     try {
       const q = (qText != null ? qText : $("inp-llm-q").value).trim();
-      const res = await apiPost("/api/llm/ask", q ? { question: q, async: true } : { async: true });
+      const res = await apiPost("/api/llm/ask", q ? { question: q, lang: activeLang, async: true } : { lang: activeLang, async: true });
       if (res && res.llm) {
         if (res.llm.status !== "THINKING") llmBusy = false;
         renderLlm(res.llm);
@@ -658,7 +1365,16 @@
   $("sel-plant-pack").addEventListener("change", (ev) => {
     apiPost("/api/plant/config", { plant_pack: ev.target.value });
   });
+  document.querySelectorAll(".crop-chip").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const pk = btn.dataset.pack || "all";
+      document.querySelectorAll(".crop-chip").forEach((b) => b.classList.toggle("active", b === btn));
+      if ($("sel-plant-pack")) $("sel-plant-pack").value = pk;
+      apiPost("/api/plant/config", { plant_pack: pk });
+    });
+  });
   $("btn-plant-clear").addEventListener("click", async () => {
+    if (!window.confirm("Clear recent plant scan log?")) return;
     const res = await apiPost("/api/plant/clear", {});
     if (res && res.plant) renderPlant(res.plant);
   });
@@ -681,9 +1397,13 @@
   async function poll() {
     try {
       const r = await fetch("/api/state");
-      if (r.ok) renderState(await r.json());
+      if (r.ok) {
+        renderState(await r.json());
+      } else if ($("conn-banner")) {
+        $("conn-banner").classList.add("visible");
+      }
     } catch (_e) {
-      /* ignore */
+      if ($("conn-banner")) $("conn-banner").classList.add("visible");
     }
   }
   poll();

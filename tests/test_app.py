@@ -1,5 +1,6 @@
 import os
 import sys
+import time
 import unittest
 import zlib
 from pathlib import Path
@@ -300,12 +301,15 @@ class TestCarHostAgent(unittest.TestCase):
         svc = app_main.UfoYoloCarService(web_ui=None, start_threads=False)
         self.addCleanup(svc.stop)
 
-        # Camera video on round OLED is enabled ONLY in manual mode
+        # Camera video on round OLED is enabled ONLY in manual mode; MiDaS in autopilot
         self.assertTrue(svc.snapshot()["tft"]["video_active"])
+        self.assertFalse(svc.snapshot()["tft"]["midas_active"])
         svc.set_nav_mode("autopilot")
         self.assertFalse(svc.snapshot()["tft"]["video_active"])
+        self.assertTrue(svc.snapshot()["tft"]["midas_active"])
         svc.set_nav_mode("route")
         self.assertFalse(svc.snapshot()["tft"]["video_active"])
+        self.assertFalse(svc.snapshot()["tft"]["midas_active"])
         svc.set_nav_mode("manual")
         self.assertTrue(svc.snapshot()["tft"]["video_active"])
 
@@ -325,7 +329,7 @@ class TestCarHostAgent(unittest.TestCase):
         self.assertNotIn("frey", svc.snapshot())
 
         # General Rover LLM (telemetry fallback & mocked arduino:llm Qwen3.5)
-        out_fb = svc.ask_rover_llm("Check rover telemetry")
+        out_fb = svc.ask_rover_llm("Check rover telemetry", lang="en")
         self.assertTrue(out_fb["ok"])
         self.assertEqual(out_fb["llm"]["status"], "READY_FALLBACK")
         self.assertIn("Live Telemetry Summary", out_fb["llm"]["reply"])
@@ -340,13 +344,31 @@ class TestCarHostAgent(unittest.TestCase):
 
         fake = _FakeLLM()
         svc.llm = fake
-        out_llm = svc.ask_rover_llm("Is the corridor clear?")
+        out_llm = svc.ask_rover_llm("Is the corridor clear?", lang="hi")
         self.assertTrue(out_llm["ok"])
         self.assertEqual(out_llm["llm"]["status"], "READY")
         self.assertTrue(out_llm["llm"]["llm_used"])
         self.assertIn("Qwen3.5", out_llm["llm"]["llm_model"])
         self.assertIn("corridor ahead is clear", out_llm["llm"]["reply"])
+        self.assertIn("Respond in Hindi", fake.last_prompt)
         self.assertIn("Is the corridor clear?", fake.last_prompt)
+        cfg_lang = svc.update_config({"lang": "te"})
+        self.assertEqual(cfg_lang["config"]["lang"], "te")
+
+        # D3 physical AI button triggers Rover LLM and writes 26-char reply to TFT
+        svc.update_config({"lang": "en"})
+        svc.on_d3_ai(1)
+        for _ in range(40):
+            if svc.snapshot()["tft"]["message"] != "AI: THINKING...":
+                break
+            time.sleep(0.02)
+        self.assertEqual(svc.snapshot()["tft"]["message"], "Rover camera and BLE senso")
+        cfg_kn = svc.update_config({"lang": "kn"})
+        self.assertEqual(cfg_kn["config"]["lang"], "kn")
+        # Ensure unsupported language like 'fr' is ignored, then restore 'en'
+        cfg_ign = svc.update_config({"lang": "fr"})
+        self.assertEqual(cfg_ign["config"]["lang"], "kn")
+        svc.update_config({"lang": "en"})
 
         # Physical button BLE flag decoding (`btn_msg`)
         import struct
@@ -392,41 +414,67 @@ class TestCarHostAgent(unittest.TestCase):
         self.assertEqual(tcfg["nav"]["roam_mode"], "hold")
         self.assertEqual(tcfg["nav"]["unstick_sec"], 1.6)
 
+        # NavMemory: movement verification, blocked cell, goal steering & speed scaling
+        mem = app_main.NavMemory()
+        mem.update_motion("forward", 0.25, motion_score=0.2, cam_connected=True)
+        self.assertFalse(mem.progress_ok)
+        mem.update_motion("forward", 0.25, motion_score=3.0, cam_connected=True)
+        self.assertTrue(mem.progress_ok)
+        self.assertGreater(mem.y, 12.0)
+        mem.mark_ahead_blocked(0.0, 1.35)
+        self.assertGreaterEqual(len(mem.blocked), 1)
+        _c, b_dir, spd = mem.score_sectors([0.2, 0.2, 0.72, 0.2, 0.2], 0.66)
+        self.assertLess(spd, 0.6)
+        self.assertIn(b_dir, ("left", "right"))
+
+        g_res = svc.set_nav_goal({"x": 16, "y": 20})
+        self.assertTrue(g_res["nav"]["memory"]["goal"]["active"])
+        self.assertEqual(g_res["nav"]["memory"]["goal"]["x"], 16.0)
+
+        # Safe YOLO follow avoids obstacle between rover & target and holds distance
+        dets = [
+            {"label": "person", "confidence": 0.9, "bbox": [140, 60, 180, 160]},
+            {"label": "chair", "confidence": 0.85, "bbox": [75, 40, 245, 220]},
+        ]
+        ycmd, yph, _ = app_main.decide_yolo_follow_safe(dets, 320, 240, "person")
+        self.assertIn(ycmd, ("left", "right"))
+        self.assertIn("YOLO OBS", yph)
+
+        # Telugu & Kannada Plant AI localized verdict
+        v_te = host_agent.build_plant_verdict(
+            [], {"is_plant": True},
+            vit_pred={"is_plant": True, "crop": "Rice", "disease": "Leaf Blast", "display_name": "Rice — Leaf Blast", "verdict": "BAD", "confidence": 0.88, "pct": 88},
+            lang="te",
+        )
+        self.assertIn("చెడిపోయింది", v_te["verdict_label"])
+        v_kn = host_agent.build_plant_verdict(
+            [], {"is_plant": True},
+            vit_pred={"is_plant": True, "crop": "Wheat", "disease": "Healthy", "display_name": "Wheat — Healthy", "verdict": "GOOD", "confidence": 0.90, "pct": 90},
+            lang="kn",
+        )
+        self.assertIn("ಉತ್ತಮ", v_kn["verdict_label"])
+
     def test_plant_classifier_good_bad_and_foliage(self) -> None:
-        import json as _json
-        classes_meta = _json.loads((app_main.ROOT_DIR / "models" / "plant_classes.json").read_text(encoding="utf-8"))
-        frey_cls = classes_meta["frey"]
-        agri_cls = classes_meta["agrivision"]
-        self.assertEqual(len(frey_cls), 30)
-        self.assertEqual(len(agri_cls), 23)
-
-        # Synthetic YOLO11 output tensor [1, 34, 4] -> Healthy Banana (id 2, GOOD) vs Black Sigatoka (id 7, BAD)
-        out = np.zeros((1, 34, 4), dtype=np.float32)
-        out[0, :4, 0] = [208.0, 208.0, 120.0, 120.0]
-        out[0, 4 + 2, 0] = 0.88  # banana_healthy -> GOOD
-        dets_good = host_agent.parse_yolo_plant_output(out, frey_cls, 1.0, (0.0, 0.0), (416, 416), conf_thresh=0.25, pack_name="frey")
-        self.assertEqual(len(dets_good), 1)
-        self.assertEqual(dets_good[0]["crop"], "Banana")
-        self.assertEqual(dets_good[0]["verdict"], "GOOD")
-
-        v_good = host_agent.build_plant_verdict(dets_good, {"is_plant": True}, sensors={"online": True, "soil_dry": True, "soil_pct": 18, "temp_c": 30.0})
+        # Primary ViT verdict for Corn/Potato/Rice/Wheat + soil alert fusion
+        v_good = host_agent.build_plant_verdict(
+            [], {"is_plant": True},
+            sensors={"online": True, "soil_dry": True, "soil_pct": 18, "temp_c": 30.0},
+            vit_pred={"is_plant": True, "crop": "Wheat", "disease": "Healthy", "display_name": "Wheat — Healthy", "verdict": "GOOD", "confidence": 0.91, "pct": 91},
+        )
         self.assertEqual(v_good["verdict"], "GOOD")
-        self.assertEqual(v_good["plant"], "Banana")
+        self.assertEqual(v_good["plant"], "Wheat")
+        self.assertEqual(v_good["model_pack"], "crop_vit_224")
         self.assertIn("Soil ALERT", v_good["recommendation"])
 
-        out_bad = np.zeros((1, 27, 4), dtype=np.float32)
-        out_bad[0, :4, 0] = [200.0, 200.0, 140.0, 140.0]
-        out_bad[0, 4 + 12, 0] = 0.79  # Rice_Blast -> BAD
-        dets_bad = host_agent.parse_yolo_plant_output(out_bad, agri_cls, 1.0, (0.0, 0.0), (416, 416), conf_thresh=0.25, pack_name="agrivision")
-        self.assertEqual(dets_bad[0]["crop"], "Rice")
-        self.assertEqual(dets_bad[0]["verdict"], "BAD")
-
-        v_bad = host_agent.build_plant_verdict(dets_bad, {"is_plant": True})
+        v_bad = host_agent.build_plant_verdict(
+            [], {"is_plant": True},
+            vit_pred={"is_plant": True, "crop": "Rice", "disease": "Brown Spot", "display_name": "Rice — Brown Spot", "verdict": "BAD", "confidence": 0.84, "pct": 84},
+        )
         self.assertEqual(v_bad["verdict"], "BAD")
         self.assertEqual(v_bad["plant"], "Rice")
 
         # Foliage gate blocks false-positive plant alerts on dark/non-plant backgrounds
-        v_none = host_agent.build_plant_verdict(dets_bad, {"is_plant": False, "green_pct": 1.6, "stress_pct": 20.9})
+        v_none = host_agent.build_plant_verdict([], {"is_plant": False, "green_pct": 1.6, "stress_pct": 20.9})
         self.assertEqual(v_none["verdict"], "NO_PLANT")
         self.assertEqual(v_none["detections"], [])
 
@@ -441,6 +489,76 @@ class TestCarHostAgent(unittest.TestCase):
         fol_bad = host_agent.assess_leaf_foliage_health(yellow_leaf)
         self.assertTrue(fol_bad["is_plant"])
         self.assertEqual(fol_bad["verdict"], "BAD")
+
+        # Other Crop (non-Rice/Wheat/Corn/Potato) still detects disease vs healthy via lesion CV
+        v_other_bad = host_agent.build_plant_verdict(
+            [], fol_bad,
+            vit_pred={"is_plant": False, "verdict": "NO_PLANT", "confidence": 0.92, "pct": 92},
+            severity={"severity_pct": 48.0, "severity_tier": "HIGH"},
+        )
+        self.assertEqual(v_other_bad["plant"], "Other Crop")
+        self.assertEqual(v_other_bad["verdict"], "BAD")
+        self.assertEqual(v_other_bad["model_pack"], "foliage_lesion_cv")
+        v_other_good = host_agent.build_plant_verdict(
+            [], fol_good,
+            vit_pred={"is_plant": False, "verdict": "NO_PLANT", "confidence": 0.88, "pct": 88},
+            severity={"severity_pct": 1.2, "severity_tier": "NONE"},
+        )
+        self.assertEqual(v_other_good["plant"], "Other Crop")
+        self.assertEqual(v_other_good["verdict"], "GOOD")
+        self.assertEqual(v_other_good["model_pack"], "foliage_lesion_cv")
+
+        # VPD (Tetens) + Causal 4-way diagnosis + NavMemory Field Health Heatmap
+        vpd_val, vpd_st = host_agent.compute_vpd_kpa(34.0, 40.0)
+        self.assertGreater(vpd_val, 1.6)
+        self.assertEqual(vpd_st, "HIGH")
+        c_water = host_agent.compute_causal_diagnosis("BAD", True, {"soil_dry": True, "soil_pct": 18, "vpd_kpa": vpd_val}, lang="en")
+        self.assertEqual(c_water["causal_code"], "WATER_STRESS")
+        c_dis = host_agent.compute_causal_diagnosis("BAD", True, {"soil_dry": False, "soil_pct": 78, "vpd_kpa": 0.9}, lang="hi")
+        self.assertEqual(c_dis["causal_code"], "DISEASE_RISK")
+        c_heat = host_agent.compute_causal_diagnosis("GOOD", True, {"soil_dry": False, "soil_pct": 55, "vpd_kpa": vpd_val}, lang="en")
+        self.assertEqual(c_heat["causal_code"], "HEAT_WARNING")
+
+        mem = app_main.NavMemory()
+        mem.stamp_health("WATER_STRESS", soil_pct=18, vpd_kpa=vpd_val)
+        mem.update_motion("forward", 0.5, 5.0, cam_connected=False)
+        mem.stamp_health("HEALTHY", soil_pct=55, vpd_kpa=0.9)
+        snap = mem.snapshot()
+        self.assertEqual(snap["farm_counts"]["WATER_STRESS"], 1)
+        self.assertEqual(snap["farm_counts"]["HEALTHY"], 1)
+        self.assertIsNotNone(snap["water_saved_pct"])
+
+        # 5G-Slice low_bw_mode & CSV farm report export
+        svc_bw = app_main.UfoYoloCarService(web_ui=None, start_threads=False)
+        self.addCleanup(svc_bw.stop)
+        svc_bw.update_config({"low_bw_mode": True})
+        self.assertTrue(svc_bw.snapshot()["low_bw_mode"])
+        self.assertEqual(svc_bw.snapshot()["bw_saved_pct"], 93)
+        csv_out = svc_bw.export_farm_csv()
+        self.assertIn("FREY PRECISION AGRICULTURE FIELD REPORT", csv_out)
+        self.assertIn("FIELD_HEATMAP_CELLS", csv_out)
+
+        # Leaf lesion segmentation & infection severity %
+        sev_good, _ = host_agent.compute_leaf_severity_metrics(green_leaf)
+        self.assertEqual(sev_good["severity_tier"], "NONE")
+        sev_bad, mask_bad = host_agent.compute_leaf_severity_metrics(yellow_leaf)
+        self.assertGreater(sev_bad["severity_pct"], 40.0)
+        self.assertEqual(sev_bad["severity_tier"], "HIGH")
+        self.assertIsNotNone(mask_bad)
+
+        # Hugging Face wambugu71/crop_leaf_diseases_vit ONNX model
+        if host_agent.CROP_VIT_ONNX_PATH.exists() and host_agent.cv2 is not None:
+            vit_net = host_agent.cv2.dnn.readNetFromONNX(str(host_agent.CROP_VIT_ONNX_PATH))
+            vit_res = host_agent.classify_crop_vit_224_bgr(vit_net, np.full((240, 320, 3), (35, 160, 40), dtype=np.uint8), use_tta=True)
+            self.assertIsNotNone(vit_res)
+            self.assertIn(vit_res["verdict"], ("GOOD", "BAD", "NO_PLANT"))
+            v_vit = host_agent.build_plant_verdict(
+                [], {"is_plant": True, "green_pct": 55.0, "stress_pct": 5.0},
+                vit_pred={"is_plant": True, "crop": "Rice", "disease": "Leaf Blast", "display_name": "Rice — Leaf Blast", "verdict": "BAD", "confidence": 0.91, "pct": 91},
+            )
+            self.assertEqual(v_vit["model_pack"], "crop_vit_224")
+            self.assertEqual(v_vit["plant"], "Rice")
+            self.assertEqual(v_vit["confidence"], 91)
 
 
 if __name__ == "__main__":

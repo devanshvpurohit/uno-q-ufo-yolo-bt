@@ -10,7 +10,9 @@ Runs natively on the UNO Q Debian host so it can access:
 
 from __future__ import annotations
 
+from collections import deque
 import json
+import math
 import os
 import pty
 import re
@@ -41,6 +43,9 @@ DEPTH_MAP_PATH = DATA_DIR / "depth_map.jpg"
 MIDAS_ONNX_PATH = MODELS_DIR / "midas_v21_small_256.onnx"
 FREY_PLANT_ONNX_PATH = MODELS_DIR / "frey_yolo11n_416.onnx"
 AGRI_PLANT_ONNX_PATH = MODELS_DIR / "agrivision_yolo12n_416.onnx"
+REALTIME_PLANT_ONNX_PATH = MODELS_DIR / "plant_realtime_224.onnx"
+PLANTVILLAGE_ONNX_PATH = MODELS_DIR / "plantvillage_38_256.onnx"
+CROP_VIT_ONNX_PATH = MODELS_DIR / "crop_leaf_vit_224.onnx"
 PLANT_CLASSES_PATH = MODELS_DIR / "plant_classes.json"
 PLANT_SCAN_PATH = DATA_DIR / "plant_scan.jpg"
 PLANT_UPLOAD_PATH = DATA_DIR / "plant_upload.jpg"
@@ -929,6 +934,39 @@ class MidasDepthEstimator:
             return dict(self.state)
 
 
+def compute_vpd_kpa(temp_c: float | None, hum_pct: float | None) -> tuple[float | None, str]:
+    """Compute Vapor Pressure Deficit (kPa) via Tetens' equation."""
+    if temp_c is None or hum_pct is None:
+        return None, "N/A"
+    try:
+        t = float(temp_c)
+        rh = max(0.0, min(100.0, float(hum_pct)))
+    except (TypeError, ValueError):
+        return None, "N/A"
+    es = 0.6108 * math.exp((17.27 * t) / (t + 237.3))
+    vpd = round(max(0.0, es * (1.0 - rh / 100.0)), 2)
+    state = "HIGH" if vpd > 1.6 else ("LOW" if vpd < 0.4 else "OPTIMAL")
+    return vpd, state
+
+
+def configure_dnn_net(net: Any) -> str:
+    """Select OpenCL FP16/GPU if available on QRB2210, else tuned 2-thread ARM CPU."""
+    if cv2 is None or net is None:
+        return "CPU"
+    try:
+        if hasattr(cv2, "ocl") and cv2.ocl.haveOpenCL():
+            cv2.ocl.setUseOpenCL(True)
+            net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
+            net.setPreferableTarget(cv2.dnn.DNN_TARGET_OPENCL_FP16)
+            return "OPENCL_FP16"
+    except Exception:
+        pass
+    cv2.setNumThreads(2)
+    net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
+    net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
+    return "CPU_2T"
+
+
 def normalize_esp32_payload(
     payload: dict,
     dry_raw: int = 0,
@@ -976,6 +1014,7 @@ def normalize_esp32_payload(
     temp_c = _fval("temp_c") if dht_ok else None
     hum = _fval("hum") if dht_ok else None
     heat_idx = _fval("heat_index_c") if dht_ok else None
+    vpd_kpa, vpd_state = compute_vpd_kpa(temp_c, hum)
 
     try:
         rssi = int(payload.get("rssi", 0))
@@ -992,6 +1031,8 @@ def normalize_esp32_payload(
         "temp_c": temp_c,
         "hum": hum,
         "heat_index_c": heat_idx,
+        "vpd_kpa": vpd_kpa,
+        "vpd_state": vpd_state,
         "dht_ok": dht_ok,
         "soil_raw": soil_raw,
         "soil_pct": pct,
@@ -1493,71 +1534,449 @@ def assess_leaf_foliage_health(bgr: np.ndarray) -> dict:
     }
 
 
+def compute_leaf_severity_metrics(bgr: np.ndarray) -> tuple[dict, np.ndarray | None]:
+    """Shadow/glare-filtered leaf lesion segmentation & infection severity %."""
+    arr = np.asarray(bgr, dtype=np.uint8)
+    if arr.ndim != 3 or arr.size == 0 or cv2 is None:
+        return {"severity_pct": 0.0, "severity_tier": "NONE"}, None
+    hsv = cv2.cvtColor(arr, cv2.COLOR_BGR2HSV)
+    h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+
+    # Reject dark shadows (v < 35) and white specular glare (s < 25 & v > 220)
+    valid = (v >= 35) & ~((s < 25) & (v > 220))
+    healthy = valid & (s >= 38) & (h >= 34) & (h <= 88)
+    lesion = valid & (
+        ((s >= 35) & (h >= 16) & (h < 34))
+        | ((s >= 30) & (v >= 25) & (v < 165) & (h >= 5) & (h < 16))
+    )
+    leaf_cnt = int(np.count_nonzero(healthy | lesion))
+    lesion_cnt = int(np.count_nonzero(lesion))
+    if leaf_cnt < 50:
+        return {"severity_pct": 0.0, "severity_tier": "NONE"}, None
+    sev_pct = round(min(100.0, (lesion_cnt / float(leaf_cnt)) * 100.0), 1)
+    tier = "HIGH" if sev_pct >= 40.0 else ("MEDIUM" if sev_pct >= 15.0 else ("LOW" if sev_pct >= 5.0 else "NONE"))
+    mask_u8 = (lesion.astype(np.uint8) * 255)
+    return {"severity_pct": sev_pct, "severity_tier": tier}, mask_u8
+
+
+def classify_realtime_plant_bgr(net: Any, bgr: np.ndarray) -> dict | None:
+    """Fast 224x224 MobileNetV3-Small GOOD / BAD / NO_PLANT classifier (~20ms on ARM CPU)."""
+    if net is None or bgr is None or bgr.size == 0 or cv2 is None:
+        return None
+    rgb = cv2.cvtColor(cv2.resize(bgr, (224, 224), interpolation=cv2.INTER_LINEAR), cv2.COLOR_BGR2RGB).astype(np.float32)
+    mean = np.array([123.675, 116.28, 103.53], dtype=np.float32)
+    std = np.array([58.395, 57.12, 57.375], dtype=np.float32)
+    arr = (rgb - mean) / std
+    blob = np.transpose(arr, (2, 0, 1))[None, ...].astype(np.float32)
+    net.setInput(blob)
+    logits = np.asarray(net.forward(), dtype=np.float32).reshape(-1)
+    if logits.size < 3:
+        return None
+    ex = np.exp(logits[:3] - float(np.max(logits[:3])))
+    probs = ex / max(float(np.sum(ex)), 1e-6)
+    labels = ("GOOD", "BAD", "NO_PLANT")
+    idx = int(np.argmax(probs))
+    return {
+        "verdict": labels[idx],
+        "is_plant": idx != 2,
+        "confidence": round(float(probs[idx]), 3),
+        "pct": int(round(float(probs[idx]) * 100.0)),
+        "probs": {"GOOD": round(float(probs[0]), 3), "BAD": round(float(probs[1]), 3), "NO_PLANT": round(float(probs[2]), 3)},
+    }
+
+
+PLANT_I18N: dict[str, dict[str, str]] = {
+    "en": {
+        "GOOD": "GOOD", "BAD": "BAD", "NO_PLANT": "NO_PLANT",
+        "soil_dry": " | Soil ALERT: DRY ({sp}%, T={tc}C) — water plant!",
+        "soil_moist": " | Soil MOIST ({sp}%, T={tc}C)",
+        "rt_bad_cond": "Real-Time Neural: Leaf Stress / Disease",
+        "rt_good_cond": "Real-Time Neural: Healthy Plant",
+        "rt_bad_rec": "Real-time neural classifier detected unhealthy foliage; inspect leaves & soil moisture.",
+        "rt_good_rec": "Real-time neural classifier sees healthy green foliage.",
+        "hsv_bad_cond": "Chlorosis / Leaf Spot Stress",
+        "hsv_good_cond": "Healthy Green Foliage",
+        "hsv_bad_rec": "Yellow/brown leaf stress detected; inspect soil moisture, pests, and drainage.",
+        "hsv_good_rec": "Green foliage outside the 11 crop packs looks visually healthy.",
+        "no_plant_cond": "No leaf or crop detected",
+        "no_plant_rec": "Point the camera closely at a leaf/plant or upload a leaf photo.",
+    },
+    "hi": {
+        "GOOD": "अच्छा (GOOD)", "BAD": "खराब (BAD)", "NO_PLANT": "पौधा नहीं",
+        "soil_dry": " | मिट्टी चेतावनी: सूखी ({sp}%, तापमान={tc}C) — पानी दें!",
+        "soil_moist": " | मिट्टी नम ({sp}%, तापमान={tc}C)",
+        "rt_bad_cond": "रियल-टाइम AI: पत्ती तनाव / रोग",
+        "rt_good_cond": "रियल-टाइम AI: स्वस्थ पौधा",
+        "rt_bad_rec": "रियल-टाइम AI ने अस्वस्थ पत्तियां पकड़ी हैं; पत्तियों और मिट्टी की नमी जांचें।",
+        "rt_good_rec": "रियल-टाइम AI के अनुसार पत्तियां स्वस्थ और हरी हैं।",
+        "hsv_bad_cond": "पीलापन / पत्ती धब्बा तनाव",
+        "hsv_good_cond": "स्वस्थ हरी पत्तियां",
+        "hsv_bad_rec": "पीली/भूरी पत्तियों का तनाव दिखा; मिट्टी की नमी और कीट जांचें।",
+        "hsv_good_rec": "सामान्य हरी पत्तियां स्वस्थ दिख रही हैं।",
+        "no_plant_cond": "कोई पत्ती या फसल नहीं मिली",
+        "no_plant_rec": "कैमरे को पत्ती के पास ले जाएं या पत्ती की फोटो अपलोड करें।",
+    },
+    "te": {
+        "GOOD": "బాగుంది (GOOD)", "BAD": "చెడిపోయింది (BAD)", "NO_PLANT": "మొక్క లేదు",
+        "soil_dry": " | నేల హెచ్చరిక: పొడిగా ఉంది ({sp}%, T={tc}C) — నీరు పోయండి!",
+        "soil_moist": " | నేల తేమగా ఉంది ({sp}%, T={tc}C)",
+        "rt_bad_cond": "రియల్-టైమ్ AI: ఆకు ఒత్తిడి / వ్యాధి",
+        "rt_good_cond": "రియల్-టైమ్ AI: ఆరోగ్యకరమైన మొక్క",
+        "rt_bad_rec": "రియల్-టైమ్ AI అనారోగ్యకరమైన ఆకులను గుర్తించింది; ఆకులు మరియు నేల తేమను పరిశీలించండి.",
+        "rt_good_rec": "రియల్-టైమ్ AI ప్రకారం ఆకులు ఆరోగ్యంగా ఉన్నాయి.",
+        "hsv_bad_cond": "ఆకు పసుపుపచ్చ / మచ్చల ఒత్తిడి",
+        "hsv_good_cond": "ఆరోగ్యకరమైన ఆకుపచ్చ ఆకులు",
+        "hsv_bad_rec": "పసుపు/గోధుమ ఆకు ఒత్తిడి గుర్తించబడింది; నేల తేమ మరియు తెగుళ్లను తనిఖీ చేయండి.",
+        "hsv_good_rec": "ఆకుపచ్చ ఆకులు ఆరోగ్యంగా కనిపిస్తున్నాయి.",
+        "no_plant_cond": "ఆకు లేదా పంట కనుగొనబడలేదు",
+        "no_plant_rec": "కెమెరాను ఆకు దగ్గర ఉంచండి లేదా ఆకు ఫోటో అప్‌లోడ్ చేయండి.",
+    },
+    "kn": {
+        "GOOD": "ಉತ್ತಮ (GOOD)", "BAD": "ಹಾನಿ (BAD)", "NO_PLANT": "ಸಸ್ಯ ಇಲ್ಲ",
+        "soil_dry": " | ಮಣ್ಣಿನ ಎಚ್ಚರಿಕೆ: ಒಣಗಿದೆ ({sp}%, T={tc}C) — ನೀರು ಹಾಕಿ!",
+        "soil_moist": " | ಮಣ್ಣು ತೇವವಾಗಿದೆ ({sp}%, T={tc}C)",
+        "rt_bad_cond": "ರಿಯಲ್-ಟೈಮ್ AI: ಎಲೆ ಒತ್ತಡ / ರೋಗ",
+        "rt_good_cond": "ರಿಯಲ್-ಟೈಮ್ AI: ಆರೋಗ್ಯಕರ ಸಸ್ಯ",
+        "rt_bad_rec": "ರಿಯಲ್-ಟೈಮ್ AI ಅನಾರೋಗ್ಯಕರ ಎಲೆಗಳನ್ನು ಪತ್ತೆ ಮಾಡಿದೆ; ಎಲೆಗಳು ಮತ್ತು ಮಣ್ಣಿನ ತೇವಾಂಶ ಪರಿಶೀಲಿಸಿ.",
+        "rt_good_rec": "ರಿಯಲ್-ಟೈಮ್ AI ಪ್ರಕಾರ ಎಲೆಗಳು ಆರೋಗ್ಯಕರವಾಗಿವೆ.",
+        "hsv_bad_cond": "ಹಳದಿ / ಎಲೆ ಚುಕ್ಕೆ ಒತ್ತಡ",
+        "hsv_good_cond": "ಆರೋಗ್ಯಕರ ಹಸಿರು ಎಲೆಗಳು",
+        "hsv_bad_rec": "ಹಳದಿ/ಕಂದು ಎಲೆ ಒತ್ತಡ ಕಂಡುಬಂದಿದೆ; ಮಣ್ಣಿನ ತೇವಾಂಶ ಮತ್ತು ಕೀಟಗಳನ್ನು ಪರಿಶೀಲಿಸಿ.",
+        "hsv_good_rec": "ಹಸಿರು ಎಲೆಗಳು ಆರೋಗ್ಯಕರವಾಗಿ ಕಾಣುತ್ತಿವೆ.",
+        "no_plant_cond": "ಯಾವುದೇ ಎಲೆ ಅಥವಾ ಬೆಳೆ ಕಂಡುಬಂದಿಲ್ಲ",
+        "no_plant_rec": "ಕ್ಯಾಮೆರಾವನ್ನು ಎಲೆಯ ಹತ್ತಿರ ಹಿಡಿಯಿರಿ ಅಥವಾ ಎಲೆಯ ಫೋಟೋ ಅಪ್‌ಲೋಡ್ ಮಾಡಿ.",
+    },
+}
+
+
+CAUSAL_I18N: dict[str, dict[str, tuple[str, str]]] = {
+    "en": {
+        "WATER_STRESS": ("Water Stress", "Irrigate this spot"),
+        "DISEASE_RISK": ("Fungal / Root-Rot Risk", "Do NOT irrigate — inspect leaf"),
+        "HEAT_WARNING": ("Heat / Transpiration Warning", "High VPD (>1.6 kPa) — monitor shade/water"),
+        "HEALTHY": ("Optimal", "No action needed"),
+        "STANDBY": ("Standby", "Scan a crop leaf for diagnosis"),
+    },
+    "hi": {
+        "WATER_STRESS": ("पानी की कमी (Water Stress)", "इस जगह सिंचाई करें"),
+        "DISEASE_RISK": ("फफूंद / जड़ सड़न जोखिम", "सिंचाई न करें — पत्ते की जांच करें"),
+        "HEAT_WARNING": ("गर्मी / वाष्पोत्सर्जन चेतावनी", "उच्च VPD (>1.6 kPa) — नमी पर नजर रखें"),
+        "HEALTHY": ("स्वस्थ (Optimal)", "किसी कार्रवाई की जरूरत नहीं"),
+        "STANDBY": ("तैयार", "निदान के लिए पत्ते को स्कैन करें"),
+    },
+    "te": {
+        "WATER_STRESS": ("నీటి ఒత్తిడి (Water Stress)", "ఈ చోట నీరు పెట్టండి"),
+        "DISEASE_RISK": ("ఫంగల్ / వేరు కుళ్ళు ప్రమాదం", "నీరు పెట్టవద్దు — ఆకును పరిశీలించండి"),
+        "HEAT_WARNING": ("వేడి / ఆవిరి హెచ్చరిక", "అధిక VPD (>1.6 kPa) — జాగ్రత్త వహించండి"),
+        "HEALTHY": ("ఆరోగ్యకరం (Optimal)", "చర్య అవసరం లేదు"),
+        "STANDBY": ("సిద్ధం", "నిర్ధారణ కోసం ఆకును స్కాన్ చేయండి"),
+    },
+    "kn": {
+        "WATER_STRESS": ("ನೀರಿನ ಕೊರತೆ (Water Stress)", "ಈ ಸ್ಥಳಕ್ಕೆ ನೀರು ಹಾಕಿ"),
+        "DISEASE_RISK": ("ಶಿಲೀಂಧ್ರ / ಬೇರು ಕೊಳೆತ ಅಪಾಯ", "ನೀರು ಹಾಕಬೇಡಿ — ಎಲೆಯನ್ನು ಪರಿಶೀಲಿಸಿ"),
+        "HEALTHY": ("ಆರೋಗ್ಯಕರ (Optimal)", "ಯಾವುದೇ ಕ್ರಮ ಅಗತ್ಯವಿಲ್ಲ"),
+        "HEAT_WARNING": ("ಶಾಖ / ಬಾಷ್ಪೀಕರಣ ಎಚ್ಚರಿಕೆ", "ಹೆಚ್ಚಿನ VPD (>1.6 kPa) — ಗಮನಿಸಿ"),
+        "STANDBY": ("ಸಿದ್ಧ", "ರೋಗನಿರ್ಣಯಕ್ಕೆ ಎಲೆಯನ್ನು ಸ್ಕ್ಯಾನ್ ಮಾಡಿ"),
+    },
+}
+
+
+def compute_causal_diagnosis(verdict: str, has_plant: bool, sensors: dict | None, lang: str = "en") -> dict:
+    """4-way Causal Diagnosis Fusion: Crop AI + HW-103 Soil % + Tetens VPD (kPa)."""
+    sens = sensors or {}
+    vpd_kpa = sens.get("vpd_kpa")
+    if vpd_kpa is None and sens.get("temp_c") is not None and sens.get("hum") is not None:
+        vpd_kpa, _ = compute_vpd_kpa(sens.get("temp_c"), sens.get("hum"))
+    soil_pct = sens.get("soil_pct")
+    soil_dry = bool(sens.get("soil_dry", False))
+    if not soil_dry and soil_pct is not None:
+        try:
+            soil_dry = float(soil_pct) <= 35.0
+        except (TypeError, ValueError):
+            soil_dry = False
+
+    v_up = str(verdict or "").upper()
+    if not has_plant or v_up in ("NO_PLANT", "WAIT"):
+        code = "STANDBY"
+    elif v_up == "BAD":
+        code = "WATER_STRESS" if soil_dry else "DISEASE_RISK"
+    elif v_up == "GOOD":
+        code = "HEAT_WARNING" if (vpd_kpa is not None and float(vpd_kpa) > 1.6) else "HEALTHY"
+    else:
+        code = "STANDBY"
+
+    l_code = str(lang or "en").strip().lower()
+    tmap = CAUSAL_I18N.get(l_code, CAUSAL_I18N["en"])
+    lbl, act = tmap.get(code, CAUSAL_I18N["en"][code])
+    return {
+        "causal_code": code,
+        "causal_label": lbl,
+        "causal_action": act,
+        "vpd_kpa": vpd_kpa,
+    }
+
+
+def apply_clahe_lab_bgr(bgr: np.ndarray) -> np.ndarray:
+    """Normalize harsh sun/shadow lighting via LAB L-channel CLAHE."""
+    if cv2 is None or bgr is None or bgr.size == 0:
+        return bgr
+    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
+    l_ch, a_ch, b_ch = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(4, 4))
+    l_eq = clahe.apply(l_ch)
+    return cv2.cvtColor(cv2.merge((l_eq, a_ch, b_ch)), cv2.COLOR_LAB2BGR)
+
+
+def extract_leaf_roi_bgr(bgr: np.ndarray) -> tuple[np.ndarray, float, tuple[int, int]]:
+    """Tightly crop foliage ROI from 320x240 frame so disease YOLO gets 2x-4x more pixels/leaf."""
+    if cv2 is None or bgr is None or bgr.size == 0:
+        return bgr, 1.0, (0, 0)
+    h, w = bgr.shape[:2]
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, np.array([15, 35, 35], dtype=np.uint8), np.array([95, 255, 255], dtype=np.uint8))
+    area_ratio = float(np.count_nonzero(mask)) / float(max(1, h * w))
+    if area_ratio < 0.04 or area_ratio > 0.85:
+        return bgr, round(area_ratio, 3), (0, 0)
+    ys, xs = np.where(mask > 0)
+    if xs.size == 0 or ys.size == 0:
+        return bgr, round(area_ratio, 3), (0, 0)
+    x1, x2 = int(xs.min()), int(xs.max())
+    y1, y2 = int(ys.min()), int(ys.max())
+    pw = max(8, int((x2 - x1) * 0.12))
+    ph = max(8, int((y2 - y1) * 0.12))
+    cx1, cy1 = max(0, x1 - pw), max(0, y1 - ph)
+    cx2, cy2 = min(w, x2 + pw), min(h, y2 + ph)
+    if (cx2 - cx1) < 32 or (cy2 - cy1) < 32:
+        return bgr, round(area_ratio, 3), (0, 0)
+    return bgr[cy1:cy2, cx1:cx2], round(area_ratio, 3), (cx1, cy1)
+
+
+PLANTVILLAGE_38_CLASSES: tuple[str, ...] = (
+    "Apple___Apple_scab",
+    "Apple___Black_rot",
+    "Apple___Cedar_apple_rust",
+    "Apple___healthy",
+    "Blueberry___healthy",
+    "Cherry_(including_sour)___Powdery_mildew",
+    "Cherry_(including_sour)___healthy",
+    "Corn_(maize)___Cercospora_leaf_spot Gray_leaf_spot",
+    "Corn_(maize)___Common_rust_",
+    "Corn_(maize)___Northern_Leaf_Blight",
+    "Corn_(maize)___healthy",
+    "Grape___Black_rot",
+    "Grape___Esca_(Black_Measles)",
+    "Grape___Leaf_blight_(Isariopsis_Leaf_Spot)",
+    "Grape___healthy",
+    "Orange___Haunglongbing_(Citrus_greening)",
+    "Peach___Bacterial_spot",
+    "Peach___healthy",
+    "Pepper,_bell___Bacterial_spot",
+    "Pepper,_bell___healthy",
+    "Potato___Early_blight",
+    "Potato___Late_blight",
+    "Potato___healthy",
+    "Raspberry___healthy",
+    "Soybean___healthy",
+    "Squash___Powdery_mildew",
+    "Strawberry___Leaf_scorch",
+    "Strawberry___healthy",
+    "Tomato___Bacterial_spot",
+    "Tomato___Early_blight",
+    "Tomato___Late_blight",
+    "Tomato___Leaf_Mold",
+    "Tomato___Septoria_leaf_spot",
+    "Tomato___Spider_mites Two-spotted_spider_mite",
+    "Tomato___Target_Spot",
+    "Tomato___Tomato_Yellow_Leaf_Curl_Virus",
+    "Tomato___Tomato_mosaic_virus",
+    "Tomato___healthy",
+)
+
+
+def classify_plantvillage_256_bgr(
+    net: Any,
+    bgr: np.ndarray,
+    prob_history: deque | None = None,
+    use_tta: bool = False,
+) -> dict | None:
+    """Center-crop square, resize 256x256 RGB, normalize /255.0, and run 38-class PlantVillage ONNX (with optional 2-crop flip TTA)."""
+    if cv2 is None or net is None or bgr is None or bgr.size == 0:
+        return None
+    h, w = bgr.shape[:2]
+    size = min(h, w)
+    top = max(0, (h - size) // 2)
+    left = max(0, (w - size) // 2)
+    square = bgr[top : top + size, left : left + size]
+    resized = cv2.resize(square, (256, 256), interpolation=cv2.INTER_LINEAR)
+    rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+    blob = np.expand_dims(rgb, axis=0)  # (1, 256, 256, 3) NHWC
+    net.setInput(blob)
+    raw_probs = np.asarray(net.forward(), dtype=np.float32).reshape(-1)
+    if raw_probs.size != len(PLANTVILLAGE_38_CLASSES):
+        return None
+    if use_tta:
+        rgb_flip = np.ascontiguousarray(rgb[:, ::-1, :])
+        net.setInput(np.expand_dims(rgb_flip, axis=0))
+        flip_probs = np.asarray(net.forward(), dtype=np.float32).reshape(-1)
+        if flip_probs.size == raw_probs.size:
+            raw_probs = 0.5 * (raw_probs + flip_probs)
+    if prob_history is not None:
+        prob_history.append(raw_probs)
+        probs = np.mean(np.stack(list(prob_history), axis=0), axis=0)
+    else:
+        probs = raw_probs
+    idx = int(np.argmax(probs))
+    conf = float(probs[idx])
+    raw_lbl = PLANTVILLAGE_38_CLASSES[idx]
+    if "___" in raw_lbl:
+        crop_raw, dis_raw = raw_lbl.split("___", 1)
+    else:
+        crop_raw, dis_raw = raw_lbl, "Unknown"
+    crop_clean = crop_raw.replace("_", " ").replace("  ", " ").strip()
+    dis_clean = dis_raw.replace("_", " ").replace("  ", " ").strip()
+    is_healthy = dis_clean.lower() == "healthy"
+    verdict = "GOOD" if is_healthy else "BAD"
+    return {
+        "raw_label": raw_lbl,
+        "crop": crop_clean,
+        "disease": "Healthy" if is_healthy else dis_clean,
+        "display_name": f"{crop_clean} — {'Healthy' if is_healthy else dis_clean}",
+        "is_healthy": is_healthy,
+        "verdict": verdict,
+        "confidence": round(conf, 4),
+        "pct": int(round(conf * 100)),
+        "pack": "plantvillage_256",
+    }
+
+
+CROP_VIT_CLASSES: tuple[str, ...] = (
+    "Corn___Common_Rust",
+    "Corn___Gray_Leaf_Spot",
+    "Corn___Healthy",
+    "Invalid",
+    "Potato___Early_Blight",
+    "Potato___Healthy",
+    "Potato___Late_Blight",
+    "Rice___Brown_Spot",
+    "Rice___Healthy",
+    "Rice___Leaf_Blast",
+    "Wheat___Brown_Rust",
+    "Wheat___Healthy",
+    "Wheat___Yellow_Rust",
+)
+
+
+def classify_crop_vit_224_bgr(
+    net: Any,
+    bgr: np.ndarray,
+    use_tta: bool = True,
+) -> dict | None:
+    """Run wambugu71/crop_leaf_diseases_vit (224x224, mean=0.5, std=0.5) via OpenCV DNN."""
+    if cv2 is None or net is None or bgr is None or bgr.size == 0:
+        return None
+    h, w = bgr.shape[:2]
+    size = min(h, w)
+    top = max(0, (h - size) // 2)
+    left = max(0, (w - size) // 2)
+    square = bgr[top : top + size, left : left + size]
+    blob = cv2.dnn.blobFromImage(
+        square, scalefactor=1.0 / 127.5, size=(224, 224),
+        mean=(127.5, 127.5, 127.5), swapRB=True, crop=False,
+    )
+    net.setInput(blob)
+    logits = np.asarray(net.forward(), dtype=np.float32).reshape(-1)
+    if logits.size != len(CROP_VIT_CLASSES):
+        return None
+    logits = logits - float(np.max(logits))
+    exp_l = np.exp(logits)
+    probs = exp_l / np.maximum(1e-8, np.sum(exp_l))
+    if use_tta:
+        blob_flip = cv2.dnn.blobFromImage(
+            cv2.flip(square, 1), scalefactor=1.0 / 127.5, size=(224, 224),
+            mean=(127.5, 127.5, 127.5), swapRB=True, crop=False,
+        )
+        net.setInput(blob_flip)
+        logits_f = np.asarray(net.forward(), dtype=np.float32).reshape(-1)
+        if logits_f.size == probs.size:
+            logits_f = logits_f - float(np.max(logits_f))
+            exp_f = np.exp(logits_f)
+            probs = 0.5 * (probs + exp_f / np.maximum(1e-8, np.sum(exp_f)))
+    idx = int(np.argmax(probs))
+    conf = float(probs[idx])
+    raw_lbl = CROP_VIT_CLASSES[idx]
+    if raw_lbl == "Invalid":
+        return {
+            "raw_label": raw_lbl,
+            "is_plant": False,
+            "verdict": "NO_PLANT",
+            "confidence": round(conf, 4),
+            "pct": int(round(conf * 100)),
+            "pack": "crop_vit_224",
+        }
+    crop_raw, dis_raw = raw_lbl.split("___", 1)
+    crop_clean = crop_raw.replace("_", " ").strip()
+    dis_clean = dis_raw.replace("_", " ").strip()
+    is_healthy = dis_clean.lower() == "healthy"
+    verdict = "GOOD" if is_healthy else "BAD"
+    return {
+        "raw_label": raw_lbl,
+        "is_plant": True,
+        "crop": crop_clean,
+        "disease": "Healthy" if is_healthy else dis_clean,
+        "display_name": f"{crop_clean} — {'Healthy' if is_healthy else dis_clean}",
+        "is_healthy": is_healthy,
+        "verdict": verdict,
+        "confidence": round(conf, 4),
+        "pct": int(round(conf * 100)),
+        "pack": "crop_vit_224",
+    }
+
+
 def build_plant_verdict(
     detections: list[dict],
     foliage: dict,
     sensors: dict | None = None,
     scan_ms: float = 0.0,
     source: str = "live_cam",
+    realtime_pred: dict | None = None,
+    pv_pred: dict | None = None,
+    vit_pred: dict | None = None,
+    severity: dict | None = None,
+    lang: str = "en",
 ) -> dict:
-    """Synthesize final Which Plant + GOOD/BAD health verdict fused with ESP32 soil/DHT11 telemetry."""
+    """Synthesize final plant health verdict using ViT (Corn/Potato/Rice/Wheat) + lesion CV fallback for all other plants."""
+    l_code = str(lang or "en").strip().lower()
+    tr = PLANT_I18N.get(l_code, PLANT_I18N["en"])
     sens = sensors or {}
+    sev = severity or {}
     soil_note = ""
     if sens.get("online"):
         sp = sens.get("soil_pct")
         tc = sens.get("temp_c")
         if sens.get("soil_dry"):
-            soil_note = f" | Soil ALERT: DRY ({sp}%, T={tc}C) — water plant!"
+            soil_note = tr["soil_dry"].format(sp=sp, tc=tc)
         else:
-            soil_note = f" | Soil MOIST ({sp}%, T={tc}C)"
+            soil_note = tr["soil_moist"].format(sp=sp, tc=tc)
 
-    if detections and foliage.get("is_plant", True):
-        top = detections[0]
-        bad_dets = [d for d in detections if not d.get("is_healthy")]
-        good_dets = [d for d in detections if d.get("is_healthy")]
-        # Prefer reporting BAD if a clear disease lesion (>=0.28) co-occurs with healthy leaves
-        primary = bad_dets[0] if (bad_dets and bad_dets[0]["confidence"] >= max(0.28, top["confidence"] - 0.12)) else top
-        verdict = primary["verdict"]
-        rec = primary.get("recommendation") or (
-            "Foliage looks healthy." if verdict == "GOOD" else "Isolate affected leaves and inspect undersides."
-        )
-        return {
+    has_leaf_signal = bool(foliage.get("is_plant", False)) or (source == "upload")
+    vit_is_plant = bool(vit_pred and vit_pred.get("is_plant"))
+    vit_conf = float(vit_pred.get("confidence", 0.0)) if vit_is_plant else 0.0
+
+    # 1. Primary AI: wambugu71/crop_leaf_diseases_vit (Corn, Potato, Rice, Wheat)
+    if vit_is_plant and vit_pred is not None and (has_leaf_signal or vit_conf >= 0.65) and vit_conf >= 0.50:
+        verdict = str(vit_pred["verdict"])
+        rec = tr["rt_good_rec"] if verdict == "GOOD" else tr["rt_bad_rec"]
+        out = {
             "ok": True,
             "has_plant": True,
-            "plant": primary["crop"],
-            "condition": primary["disease"],
-            "display_name": primary["display_name"],
+            "plant": str(vit_pred["crop"]),
+            "condition": str(vit_pred["disease"]),
+            "display_name": str(vit_pred["display_name"]),
             "verdict": verdict,
-            "confidence": primary["pct"],
-            "model_pack": primary.get("pack", "onnx"),
-            "detections": detections[:8],
-            "healthy_count": len(good_dets),
-            "diseased_count": len(bad_dets),
-            "foliage_green_pct": foliage.get("green_pct", 0.0),
-            "foliage_stress_pct": foliage.get("stress_pct", 0.0),
-            "recommendation": rec + soil_note,
-            "scan_ms": round(scan_ms, 1),
-            "source": source,
-            "ts": round(time.time(), 2),
-        }
-
-    if foliage.get("is_plant"):
-        verdict = str(foliage.get("verdict", "GOOD"))
-        cond = "Chlorosis / Leaf Spot Stress" if verdict == "BAD" else "Healthy Green Foliage"
-        rec = (
-            "Yellow/brown leaf stress detected; inspect soil moisture, pests, and drainage."
-            if verdict == "BAD"
-            else "Green foliage outside the 11 crop packs looks visually healthy."
-        )
-        return {
-            "ok": True,
-            "has_plant": True,
-            "plant": "General Plant / Leaf",
-            "condition": cond,
-            "display_name": f"General Plant — {cond}",
-            "verdict": verdict,
-            "confidence": int(foliage.get("pct", 60)),
-            "model_pack": "foliage_hsv",
+            "verdict_label": tr.get(verdict, verdict),
+            "confidence": int(vit_pred.get("pct", 80)),
+            "consensus": False,
+            "model_pack": "crop_vit_224",
             "detections": [],
             "healthy_count": 1 if verdict == "GOOD" else 0,
             "diseased_count": 1 if verdict == "BAD" else 0,
@@ -1568,14 +1987,53 @@ def build_plant_verdict(
             "source": source,
             "ts": round(time.time(), 2),
         }
+        out.update(compute_causal_diagnosis(verdict, True, sens, lang=l_code))
+        return out
+
+    # 2. Other Crops / Plants fallback (when not Corn/Potato/Rice/Wheat, still detect disease vs healthy)
+    if foliage.get("is_plant"):
+        sev_pct = float(sev.get("severity_pct", 0.0) or 0.0)
+        has_disease = (str(foliage.get("verdict", "GOOD")) == "BAD") or (sev_pct >= 10.0)
+        verdict = "BAD" if has_disease else "GOOD"
+        cond = (
+            f"{tr['hsv_bad_cond']} ({sev_pct:.1f}%)"
+            if (has_disease and sev_pct >= 5.0)
+            else (tr["hsv_bad_cond"] if has_disease else tr["hsv_good_cond"])
+        )
+        rec = tr["hsv_bad_rec"] if has_disease else tr["hsv_good_rec"]
+        conf_pct = max(int(foliage.get("pct", 65)), min(95, int(round(55.0 + sev_pct * 0.6)))) if has_disease else max(65, int(foliage.get("pct", 70)))
+        out = {
+            "ok": True,
+            "has_plant": True,
+            "plant": "Other Crop",
+            "condition": cond,
+            "display_name": f"Other Crop — {cond}",
+            "verdict": verdict,
+            "verdict_label": tr.get(verdict, verdict),
+            "confidence": conf_pct,
+            "consensus": False,
+            "model_pack": "foliage_lesion_cv",
+            "detections": [],
+            "healthy_count": 1 if verdict == "GOOD" else 0,
+            "diseased_count": 1 if verdict == "BAD" else 0,
+            "foliage_green_pct": foliage.get("green_pct", 0.0),
+            "foliage_stress_pct": foliage.get("stress_pct", 0.0),
+            "recommendation": rec + soil_note,
+            "scan_ms": round(scan_ms, 1),
+            "source": source,
+            "ts": round(time.time(), 2),
+        }
+        out.update(compute_causal_diagnosis(verdict, True, sens, lang=l_code))
+        return out
 
     return {
         "ok": True,
         "has_plant": False,
         "plant": "None",
-        "condition": "No leaf or crop detected",
-        "display_name": "No plant in frame",
+        "condition": tr["no_plant_cond"],
+        "display_name": tr["no_plant_cond"],
         "verdict": "NO_PLANT",
+        "verdict_label": tr["NO_PLANT"],
         "confidence": 0,
         "model_pack": "none",
         "detections": [],
@@ -1583,7 +2041,7 @@ def build_plant_verdict(
         "diseased_count": 0,
         "foliage_green_pct": foliage.get("green_pct", 0.0),
         "foliage_stress_pct": foliage.get("stress_pct", 0.0),
-        "recommendation": "Point the camera closely at a leaf/plant or upload a leaf photo." + soil_note,
+        "recommendation": tr["no_plant_rec"] + soil_note,
         "scan_ms": round(scan_ms, 1),
         "source": source,
         "ts": round(time.time(), 2),
@@ -1600,27 +2058,30 @@ class PlantClassifier:
         self.pack = "all"
         self.conf = 0.25
         self.watch = False
+        self.lang = "en"
         self._lock = threading.Lock()
         self._infer_lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._nets: dict[str, Any] = {}
+        self._recent_verdicts: deque[str] = deque(maxlen=5)
+        self._pv_prob_history: deque[np.ndarray] = deque(maxlen=4)
         self._classes: dict[str, list[dict]] = {"frey": [], "agrivision": []}
         self._load_classes()
         self.history: list[dict] = self._load_history()
         self.state: dict = {
-            "ready": FREY_PLANT_ONNX_PATH.exists() or AGRI_PLANT_ONNX_PATH.exists(),
+            "ready": CROP_VIT_ONNX_PATH.exists(),
             "watch": False,
-            "pack": self.pack,
+            "pack": "crop_vit",
             "conf": self.conf,
-            "num_classes": len(self._classes["frey"]) + len(self._classes["agrivision"]),
+            "num_classes": len(CROP_VIT_CLASSES),
             "has_plant": False,
             "plant": "Ready",
             "condition": "Press Scan Plant or upload leaf photo",
-            "display_name": "Plant Classifier Standby (11 crops / 53 classes)",
+            "display_name": "ViT Crop Classifier Standby (Corn/Potato/Rice/Wheat + Any Leaf)",
             "verdict": "WAIT",
             "confidence": 0,
-            "recommendation": "Supports Banana, Cauliflower, Chilli, Groundnut, Radish, Corn, Cotton, Jute, Rice, Sugarcane, Wheat + general foliage.",
+            "recommendation": "Uses wambugu71/crop_leaf_diseases_vit for Corn, Potato, Rice, Wheat + lesion CV for any other plant.",
             "detections": [],
             "scan_ms": None,
             "scans": 0,
@@ -1647,32 +2108,31 @@ class PlantClassifier:
             pass
         return []
 
-    def configure(self, rotation: int | None = None, watch: bool | None = None, pack: str | None = None, conf: float | None = None) -> None:
+    def configure(self, rotation: int | None = None, watch: bool | None = None, pack: str | None = None, conf: float | None = None, lang: str | None = None) -> None:
         with self._lock:
             if rotation is not None:
                 self.rotation = int(rotation) % 360
             if watch is not None:
                 self.watch = bool(watch)
                 self.state["watch"] = self.watch
-            if pack in ("all", "frey", "agrivision"):
+            if pack in ("all", "frey", "agrivision", "plantvillage", "crop_vit"):
                 self.pack = str(pack)
                 self.state["pack"] = self.pack
             if conf is not None:
                 self.conf = max(0.1, min(0.95, float(conf)))
                 self.state["conf"] = round(self.conf, 2)
+            if lang in ("en", "hi", "te", "kn"):
+                self.lang = str(lang)
 
     def _ensure_net(self, key: str):
+        if key != "crop_vit":
+            return None
         if key in self._nets:
             return self._nets[key]
-        if cv2 is None:
+        if cv2 is None or not CROP_VIT_ONNX_PATH.exists():
             return None
-        path = FREY_PLANT_ONNX_PATH if key == "frey" else AGRI_PLANT_ONNX_PATH
-        if not path.exists():
-            return None
-        cv2.setNumThreads(2)
-        net = cv2.dnn.readNetFromONNX(str(path))
-        net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
-        net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
+        net = cv2.dnn.readNetFromONNX(str(CROP_VIT_ONNX_PATH))
+        configure_dnn_net(net)
         self._nets[key] = net
         return net
 
@@ -1683,48 +2143,72 @@ class PlantClassifier:
         with self._lock:
             pack = self.pack
             conf = self.conf
+            lang = self.lang
 
         t0 = time.monotonic()
-        foliage = assess_leaf_foliage_health(bgr)
-        detections: list[dict] = []
+        if source == "live_watch":
+            gray_chk = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+            if float(cv2.Laplacian(gray_chk, cv2.CV_64F).var()) < 15.0:
+                with self._lock:
+                    if self.state.get("scans", 0) > 0:
+                        return dict(self.state)
 
-        # Fast 2ms foliage pre-gate on live camera avoids wasting ~1.3s CPU on blank/dark non-plant rooms
-        run_onnx = bool(foliage.get("is_plant")) or (source == "upload")
-        if run_onnx:
-            packs = ("frey", "agrivision") if pack == "all" else (pack,)
-            with self._infer_lock:
-                padded, ratio, pad = letterbox_bgr_416(bgr, 416)
-                blob = cv2.dnn.blobFromImage(padded, 1.0 / 255.0, (416, 416), swapRB=True, crop=False)
-                for p_key in packs:
-                    net = self._ensure_net(p_key)
-                    cls_list = self._classes.get(p_key, [])
-                    if net is None or not cls_list:
-                        continue
-                    net.setInput(blob)
-                    out = net.forward()
-                    detections.extend(
-                        parse_yolo_plant_output(
-                            out, cls_list, ratio, pad, bgr.shape[:2],
-                            conf_thresh=conf, nms_thresh=0.45, pack_name=p_key,
-                        )
-                    )
-            detections.sort(key=lambda d: d["confidence"], reverse=True)
+        norm_bgr = apply_clahe_lab_bgr(bgr)
+        roi_bgr, roi_ratio, (ox, oy) = extract_leaf_roi_bgr(norm_bgr)
+        cls_crop = roi_bgr if roi_ratio >= 0.04 else norm_bgr
+        foliage = assess_leaf_foliage_health(norm_bgr)
+        sev_info, lesion_mask = compute_leaf_severity_metrics(roi_bgr) if (foliage.get("is_plant") or source == "upload") else ({"severity_pct": 0.0, "severity_tier": "NONE"}, None)
+
+        vit_pred: dict | None = None
+        if foliage.get("is_plant") or source == "upload":
+            vit_net = self._ensure_net("crop_vit")
+            if vit_net is not None:
+                with self._infer_lock:
+                    vit_pred = classify_crop_vit_224_bgr(vit_net, cls_crop, use_tta=(source != "live_watch"))
 
         dt_ms = (time.monotonic() - t0) * 1000.0
-        res = build_plant_verdict(detections, foliage, sensors=self.sensors.snapshot(), scan_ms=dt_ms, source=source)
+        res = build_plant_verdict(
+            [], foliage, sensors=self.sensors.snapshot(),
+            scan_ms=dt_ms, source=source, vit_pred=vit_pred, severity=sev_info, lang=lang,
+        )
+        if source == "live_watch":
+            self._recent_verdicts.append(str(res.get("verdict", "NO_PLANT")))
+            if len(self._recent_verdicts) >= 3:
+                votes = {k: self._recent_verdicts.count(k) for k in ("GOOD", "BAD", "NO_PLANT")}
+                top_v = max(votes, key=lambda k: votes[k])
+                if votes[top_v] >= 3 and top_v != res.get("verdict"):
+                    res["verdict"] = top_v
+                    res["has_plant"] = top_v in ("GOOD", "BAD")
+                    res.update(compute_causal_diagnosis(top_v, res["has_plant"], self.sensors.snapshot(), lang=lang))
+        if res.get("has_plant"):
+            res.update(sev_info)
+        else:
+            res["severity_pct"] = 0.0
+            res["severity_tier"] = "NONE"
+            lesion_mask = None
 
-        # Render crisp annotated image with GREEN (GOOD) / RED (BAD) boxes and top badge
+        if res.get("has_plant") and roi_ratio < 0.08 and int(res.get("confidence", 0)) < 55:
+            res["low_res_warning"] = True
+            res["recommendation"] = str(res.get("recommendation", "")) + " (Move closer to leaf for higher detail)"
+
+        # Render crisp annotated image with GREEN (GOOD) / RED (BAD) boxes, lesion contours, & top badge
         vis_img = bgr.copy()
+        if lesion_mask is not None and res.get("severity_pct", 0.0) >= 5.0:
+            contours, _ = cv2.findContours(lesion_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if contours:
+                shifted = [c + np.array([[[ox, oy]]], dtype=c.dtype) for c in contours if cv2.contourArea(c) >= 18]
+                if shifted:
+                    cv2.drawContours(vis_img, shifted, -1, (0, 69, 255), 1)
         for det in res["detections"]:
             x1, y1, x2, y2 = det["bbox"]
             col = (34, 197, 94) if det["verdict"] == "GOOD" else (48, 68, 239)
             cv2.rectangle(vis_img, (x1, y1), (x2, y2), col, 2)
-            tag = f"{det['verdict']}: {det['crop']} {det['pct']}%"
+            tag = f"{det.get('disease', det['verdict'])} {det['pct']}%"[:28]
             cv2.rectangle(vis_img, (x1, max(0, y1 - 18)), (min(vis_img.shape[1], x1 + len(tag) * 7 + 8), y1), col, -1)
             cv2.putText(vis_img, tag, (x1 + 3, max(12, y1 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 255), 1, cv2.LINE_AA)
         hdr_col = (22, 140, 62) if res["verdict"] == "GOOD" else ((36, 48, 200) if res["verdict"] == "BAD" else (40, 50, 70))
         cv2.rectangle(vis_img, (0, 0), (vis_img.shape[1], 24), hdr_col, -1)
-        hdr_txt = f"{res['verdict']}: {res['display_name']} ({res['confidence']}%)"[:48]
+        hdr_txt = f"{res['plant']}: {res['condition']} ({res['verdict']} {res['confidence']}%)"[:48]
         cv2.putText(vis_img, hdr_txt, (8, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 255, 255), 1, cv2.LINE_AA)
         ok_enc, enc = cv2.imencode(".jpg", vis_img, [int(cv2.IMWRITE_JPEG_QUALITY), 86])
         if ok_enc:
@@ -1752,7 +2236,7 @@ class PlantClassifier:
             res["watch"] = self.watch
             res["pack"] = self.pack
             res["conf"] = self.conf
-            res["num_classes"] = len(self._classes["frey"]) + len(self._classes["agrivision"])
+            res["num_classes"] = len(CROP_VIT_CLASSES)
             res["error"] = ""
             res["history"] = list(self.history)
             self.state = res
@@ -1801,7 +2285,7 @@ class PlantClassifier:
         self._stop.set()
 
     def _watch_loop(self) -> None:
-        while not self._stop.wait(2.8):
+        while not self._stop.wait(0.55):
             with self._lock:
                 w = self.watch
             if not w:
@@ -1957,6 +2441,7 @@ class CarHostAgent:
                 watch=bool(msg["watch"]) if "watch" in msg else None,
                 pack=str(msg["pack"]) if "pack" in msg else None,
                 conf=float(msg["conf"]) if "conf" in msg else None,
+                lang=str(msg["lang"]) if "lang" in msg else None,
             )
             self._write_status_now()
             return {"ok": True, "plant": self.plant.snapshot()}

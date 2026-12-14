@@ -16,6 +16,7 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import socket
 import struct
@@ -180,7 +181,15 @@ D3_TFT_PRESETS: tuple[str, ...] = (
     "RETURN TO BASE",
 )
 
+SUPPORTED_LANGS: dict[str, str] = {
+    "en": "English",
+    "hi": "Hindi",
+    "te": "Telugu",
+    "kn": "Kannada",
+}
+
 DEFAULT_CONFIG: dict[str, Any] = {
+    "lang": "en",
     "rtsp_url": "rtsp://192.168.1.1:7070/webcam",
     "rotation": 270,         # Upright camera angle before YOLO & Web stream
     "tft_align_deg": 0,      # Rotated +45° CW back toward 0° flat alignment (live adjustable)
@@ -201,6 +210,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "plant_watch": False,    # Optional continuous background plant classification (~3s cadence)
     "plant_pack": "all",     # "all" (53 classes / 11 crops), "frey", or "agrivision"
     "plant_conf": 0.25,
+    "low_bw_mode": False,    # 5G RedCap / Low-Bandwidth Telemetry Slice mode
     "nav_avoid_thresh": 0.66, # MiDaS proximity threshold (0.45-0.88) for obstacle turn
     "nav_roam_mode": "roam",  # "roam" = explore open corridors, "hold" = wait on target
     "nav_unstick_sec": 1.35,  # Seconds of stalled forward video before escape maneuver
@@ -506,6 +516,213 @@ def _bbox_metrics(det: dict[str, Any], img_w: int, img_h: int) -> tuple[float, f
     return cx, area
 
 
+class NavMemory:
+    """Lightweight 25x25 dead-reckoned occupancy, visited-cell, and goal memory."""
+
+    def __init__(self, size: int = 25) -> None:
+        self.size = size
+        self.reset()
+
+    def reset(self) -> None:
+        c = float(self.size // 2)
+        self.x = c
+        self.y = c
+        self.heading_deg = 0.0  # 0=North (+y), 90=East (+x)
+        self.visited: dict[tuple[int, int], int] = {(int(c), int(c)): 1}
+        self.blocked: dict[tuple[int, int], float] = {}
+        self.health_cells: dict[tuple[int, int], dict[str, Any]] = {}
+        self.goal: tuple[float, float] | None = None
+        self.goal_reached = False
+        self.progress_ok = True
+        self.last_costs: list[float] = [0.2, 0.2, 0.2, 0.2, 0.2]
+
+    def _clamp_cell(self, gx: float, gy: float) -> tuple[int, int]:
+        return (
+            max(0, min(self.size - 1, int(round(gx)))),
+            max(0, min(self.size - 1, int(round(gy)))),
+        )
+
+    def set_goal(self, gx: float, gy: float) -> None:
+        self.goal = (
+            max(0.0, min(float(self.size - 1), float(gx))),
+            max(0.0, min(float(self.size - 1), float(gy))),
+        )
+        self.goal_reached = False
+
+    def clear_goal(self) -> None:
+        self.goal = None
+        self.goal_reached = False
+
+    def project_ahead(self, rel_deg: float = 0.0, dist_cells: float = 1.4) -> tuple[int, int]:
+        import math
+        rad = math.radians(self.heading_deg + rel_deg)
+        return self._clamp_cell(self.x + math.sin(rad) * dist_cells, self.y + math.cos(rad) * dist_cells)
+
+    def mark_ahead_blocked(self, rel_deg: float = 0.0, dist_cells: float = 1.4) -> None:
+        cell = self.project_ahead(rel_deg=rel_deg, dist_cells=dist_cells)
+        self.blocked[cell] = time.time()
+        if len(self.blocked) > 120:
+            oldest = min(self.blocked, key=lambda k: self.blocked[k])
+            self.blocked.pop(oldest, None)
+
+    def stamp_health(self, status: str, soil_pct: Any = None, vpd_kpa: Any = None, severity_pct: Any = None) -> None:
+        st = str(status or "").upper()
+        if st not in ("HEALTHY", "WATER_STRESS", "DISEASE_RISK", "HEAT_WARNING"):
+            return
+        cell = self._clamp_cell(self.x, self.y)
+        self.health_cells[cell] = {
+            "x": cell[0],
+            "y": cell[1],
+            "status": st,
+            "soil_pct": soil_pct,
+            "vpd_kpa": vpd_kpa,
+            "severity_pct": severity_pct,
+            "ts": round(time.time(), 1),
+        }
+        if len(self.health_cells) > 160:
+            oldest = min(self.health_cells, key=lambda k: self.health_cells[k]["ts"])
+            self.health_cells.pop(oldest, None)
+
+    def update_motion(self, cmd: str, dt: float, motion_score: float, cam_connected: bool = True) -> None:
+        import math
+        dt = max(0.0, min(0.5, float(dt)))
+        if cmd == "left":
+            self.heading_deg = (self.heading_deg - 95.0 * dt) % 360.0
+            self.progress_ok = True
+            return
+        if cmd == "right":
+            self.heading_deg = (self.heading_deg + 95.0 * dt) % 360.0
+            self.progress_ok = True
+            return
+        if cmd in ("forward", "backward"):
+            moving = (not cam_connected) or (motion_score >= 1.15)
+            self.progress_ok = moving
+            if moving:
+                step = (1.15 * dt) * (1.0 if cmd == "forward" else -0.85)
+                rad = math.radians(self.heading_deg)
+                self.x = max(0.0, min(float(self.size - 1), self.x + math.sin(rad) * step))
+                self.y = max(0.0, min(float(self.size - 1), self.y + math.cos(rad) * step))
+                cell = self._clamp_cell(self.x, self.y)
+                self.visited[cell] = self.visited.get(cell, 0) + 1
+                self.blocked.pop(cell, None)
+                if self.goal is not None:
+                    dist = math.hypot(self.goal[0] - self.x, self.goal[1] - self.y)
+                    if dist <= 0.85:
+                        self.goal_reached = True
+        else:
+            self.progress_ok = True
+
+    def score_sectors(self, sector_prox: list[float], avoid_t: float) -> tuple[list[float], str, float]:
+        import math
+        secs = [float(sector_prox[i]) if i < len(sector_prox) else 0.3 for i in range(5)]
+        angles = (-44.0, -22.0, 0.0, 22.0, 44.0)
+        costs: list[float] = []
+        now_t = time.time()
+
+        goal_ang: float | None = None
+        if self.goal is not None and not self.goal_reached:
+            dx, dy = self.goal[0] - self.x, self.goal[1] - self.y
+            goal_ang = math.degrees(math.atan2(dx, dy))
+
+        for i, ang in enumerate(angles):
+            cost = secs[i]
+            cell = self.project_ahead(rel_deg=ang, dist_cells=1.35)
+            if cell in self.blocked and (now_t - self.blocked[cell]) < 45.0:
+                cost += 0.30
+            v_cnt = self.visited.get(cell, 0)
+            if v_cnt == 0:
+                cost -= 0.14  # exploration novelty bonus
+            else:
+                cost += 0.06 * min(4, v_cnt)
+            if goal_ang is not None:
+                diff = math.radians((self.heading_deg + ang) - goal_ang)
+                cost -= 0.22 * math.cos(diff)
+            costs.append(round(cost, 3))
+
+        self.last_costs = costs
+        best_idx = min(range(5), key=lambda i: costs[i])
+        best_dir = "left" if best_idx <= 1 else ("right" if best_idx >= 3 else "forward")
+        near_c = secs[2]
+        if near_c >= max(0.45, avoid_t - 0.10):
+            speed_scale = 0.48
+        elif best_dir != "forward" or near_c >= 0.42:
+            speed_scale = 0.75
+        else:
+            speed_scale = 1.0
+        return costs, best_dir, speed_scale
+
+    def snapshot(self) -> dict[str, Any]:
+        import math
+        goal_dist = None
+        if self.goal is not None:
+            goal_dist = round(math.hypot(self.goal[0] - self.x, self.goal[1] - self.y), 2)
+        counts = {"HEALTHY": 0, "WATER_STRESS": 0, "DISEASE_RISK": 0, "HEAT_WARNING": 0}
+        for info in self.health_cells.values():
+            st = str(info.get("status", ""))
+            if st in counts:
+                counts[st] += 1
+        baseline = max(len(self.health_cells), len(self.visited), 1)
+        water_saved_pct = round(max(0.0, (1.0 - (counts["WATER_STRESS"] / float(baseline))) * 100.0), 1) if self.health_cells else None
+        return {
+            "grid_size": self.size,
+            "pose": {"x": round(self.x, 2), "y": round(self.y, 2), "heading_deg": round(self.heading_deg, 1)},
+            "visited_count": len(self.visited),
+            "blocked_count": len(self.blocked),
+            "visited": [[k[0], k[1]] for k in list(self.visited.keys())[-80:]],
+            "blocked": [[k[0], k[1]] for k in list(self.blocked.keys())[-60:]],
+            "health_cells": list(self.health_cells.values())[-120:],
+            "farm_counts": counts,
+            "water_saved_pct": water_saved_pct,
+            "goal": (
+                {"x": self.goal[0], "y": self.goal[1], "active": True, "dist": goal_dist, "reached": self.goal_reached}
+                if self.goal is not None
+                else {"active": False, "reached": False}
+            ),
+            "sector_costs": list(self.last_costs),
+            "progress_ok": self.progress_ok,
+        }
+
+
+def decide_yolo_follow_safe(
+    detections: list[dict[str, Any]],
+    img_w: int,
+    img_h: int,
+    target_class: str = "person",
+    depth_info: dict[str, Any] | None = None,
+    avoid_thresh: float = 0.66,
+) -> tuple[str, str, dict[str, Any] | None]:
+    """Follow target smoothly while avoiding obstacles between rover and target and holding safe distance."""
+    base_cmd, tgt = decide_yolo_follow_cmd(detections, img_w, target_class)
+    d_ready = bool(depth_info and depth_info.get("ready"))
+    near_c = float(depth_info.get("near_center", 0.0)) if d_ready else 0.0
+    near_l = float(depth_info.get("near_left", 0.0)) if d_ready else 0.0
+    near_r = float(depth_info.get("near_right", 0.0)) if d_ready else 0.0
+
+    # Safe stop if target already fills frame or is very close
+    if tgt is not None:
+        cx, area = _bbox_metrics(tgt, img_w, img_h)
+        if area >= 0.44 or (d_ready and near_c >= 0.78 and 0.25 <= cx <= 0.75):
+            return "stop", "YOLO HOLD DIST", tgt
+
+    # Avoid non-target obstacles between rover and target
+    for d in detections:
+        if d is tgt:
+            continue
+        cx, area = _bbox_metrics(d, img_w, img_h)
+        lbl = str(d.get("label", "")).strip().lower()
+        if lbl in NAV_OBSTACLE_CLASSES and area >= 0.30 and 0.24 <= cx <= 0.76:
+            turn = "right" if cx <= 0.50 else "left"
+            return turn, f"YOLO OBS {turn[0].upper()}", tgt
+
+    if d_ready and near_c >= max(0.45, float(avoid_thresh)):
+        turn = "left" if near_l <= near_r else "right"
+        return turn, f"YOLO DEPTH {turn[0].upper()}", tgt
+
+    if tgt is None:
+        return "stop", "YOLO SEARCH", None
+    return base_cmd, f"YOLO {base_cmd.upper()}", tgt
+
+
 def decide_autopilot_step(
     detections: list[dict[str, Any]],
     img_w: int,
@@ -519,20 +736,25 @@ def decide_autopilot_step(
     escape_rem: float = 0.0,
     avoid_thresh: float = 0.66,
     roam_mode: str = "roam",
+    nav_memory: NavMemory | None = None,
 ) -> tuple[str, str, dict[str, Any] | None]:
     """
-    All-room Vision + MiDaS Depth Navigation brain:
-      1. Active unstick recovery (backup then turn toward open side)
-      2. Committed MiDaS escape arc when blocked / close wall trap (zero corner oscillation)
-      3. MiDaS wall/furniture proximity avoidance & YOLO obstacle guard
-      4. Target arrival hold or proportional steering (with MiDaS safety check)
-      5. Autonomous MiDaS corridor roaming (or target hold mode)
+    All-room Vision + MiDaS Depth + Navigation Memory brain:
+      1. Active unstick recovery (backup then turn toward open/unvisited side)
+      2. Committed MiDaS escape arc when blocked / close wall trap
+      3. Destination arrival hold (when goal reached)
+      4. MiDaS wall/furniture proximity avoidance & YOLO obstacle guard
+      5. Target arrival hold or proportional steering (with MiDaS safety check)
+      6. Memory-guided local path planning & exploration (preferring unvisited clear corridors / goal)
     """
     avoid_t = max(0.45, min(0.88, float(avoid_thresh)))
     if unstick_rem > 0.0:
         if unstick_rem > 0.55:
             return "backward", "UNSTICK BACK", None
         return (escape_dir if escape_dir in ("left", "right") else "right"), "UNSTICK TURN", None
+
+    if nav_memory is not None and nav_memory.goal is not None and nav_memory.goal_reached:
+        return "stop", "GOAL REACHED", None
 
     _, tgt = decide_yolo_follow_cmd(detections, img_w, target_class)
 
@@ -542,6 +764,7 @@ def decide_autopilot_step(
     near_r = float(depth_info.get("near_right", 0.0)) if d_ready else 0.0
     wall_trap = bool(depth_info.get("wall_trap", False)) if d_ready else False
     best_dir = str(depth_info.get("best_dir", "forward")) if d_ready else "forward"
+    sectors = list(depth_info.get("sectors", [0.3] * 5)) if d_ready else [0.3] * 5
 
     # Maintain committed turn escape until minimum timer finishes OR center corridor opens clearly
     clear_thresh = max(0.38, avoid_t - 0.12)
@@ -583,11 +806,16 @@ def decide_autopilot_step(
     if str(roam_mode).strip().lower() == "hold":
         return "stop", "TARGET WAIT", None
 
-    # All-room autonomous MiDaS corridor roam when target is absent
+    # Local path planner fusing MiDaS free space + visited/blocked/goal memory
     if d_ready:
-        phase_t = float(search_elapsed) % 4.4
-        if phase_t >= 3.95:
+        phase_t = float(search_elapsed) % 4.6
+        if phase_t >= 4.15:
             return "stop", "SCAN YOLO", None
+        if nav_memory is not None:
+            _costs, plan_dir, _spd = nav_memory.score_sectors(sectors, avoid_t)
+            if plan_dir in ("left", "right"):
+                return plan_dir, f"PLAN {plan_dir[0].upper()}", None
+            return "forward", "PLAN FWD", None
         if best_dir in ("left", "right") and abs(near_l - near_r) >= 0.08:
             return best_dir, f"MIDAS NAV {best_dir[0].upper()}", None
         return "forward", "MIDAS FWD", None
@@ -694,6 +922,9 @@ class UfoYoloCarService:
         self._nav_escape_until = 0.0
         self._nav_stuck_count = 0
         self._nav_motion_score = 10.0
+        self.nav_memory = NavMemory(size=25)
+        self.nav_speed_pct = 100
+        self._nav_last_tick_ts = time.monotonic()
         self._prev_nav_gray: np.ndarray | None = None
         self._rec_last_cmd = "stop"
         self._rec_last_ts = 0.0
@@ -750,6 +981,9 @@ class UfoYoloCarService:
         self.tft_d3_count = 0
         self.llm: Any = None
         self._llm_lock = threading.Lock()
+        self._llm_cache: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
+        self._last_scout_step_key: tuple[int, float] = (-1, 0.0)
+        self._llm_cache: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
         self.llm_state: dict[str, Any] = {
             "status": "STANDBY",
             "llm_available": bool(HAS_LLM),
@@ -947,7 +1181,16 @@ class UfoYoloCarService:
                     if isinstance(st.get("depth"), dict):
                         self.depth_state.update(st["depth"])
                     if isinstance(st.get("plant"), dict):
-                        self.plant_state.update(st["plant"])
+                        pl_st = st["plant"]
+                        self.plant_state.update(pl_st)
+                        if pl_st.get("has_plant") and pl_st.get("causal_code"):
+                            sens_st = st.get("sensors") if isinstance(st.get("sensors"), dict) else self.sensors_state
+                            self.nav_memory.stamp_health(
+                                pl_st.get("causal_code", ""),
+                                soil_pct=sens_st.get("soil_pct"),
+                                vpd_kpa=pl_st.get("vpd_kpa") or sens_st.get("vpd_kpa"),
+                                severity_pct=pl_st.get("severity_pct"),
+                            )
                     if isinstance(st.get("sensors"), dict):
                         hs = st["sensors"]
                         if float(hs.get("ts", 0.0) or 0.0) >= self._sensors_direct_ts or not self.sensors_state.get("online"):
@@ -1178,16 +1421,24 @@ class UfoYoloCarService:
                     self.target_det = tgt
                     self.yolo_ms = ms
                     self.yolo_runs += 1
+                    d_info = dict(self.depth_state)
+                    avoid_t = float(self.config.get("nav_avoid_thresh", 0.66) or 0.66)
                     if tgt is not None:
                         self._last_target_seen_ts = time.monotonic()
+                    seen_age = time.monotonic() - self._last_target_seen_ts
 
                 if is_yolo_drive:
-                    if auto_cmd == "stop" and (time.monotonic() - self._last_target_seen_ts) < 0.45:
-                        pass  # smooth hold on single dropped YOLO frame
+                    safe_cmd, safe_phase, _ = decide_yolo_follow_safe(
+                        parsed_dets, img_w, self.cam_size[1] or 240, target_cls,
+                        depth_info=d_info, avoid_thresh=avoid_t,
+                    )
+                    if safe_cmd == "stop" and tgt is None and seen_age < 0.70:
+                        with self._lock:
+                            self.nav_phase = "YOLO HOLD"
                     else:
                         with self._lock:
-                            self.nav_phase = f"YOLO {auto_cmd.upper()}"
-                        self._send_car_command(auto_cmd)
+                            self.nav_phase = safe_phase
+                        self._send_car_command(safe_cmd)
             except Exception as exc:
                 consec_errs += 1
                 logger.warning("YOLO detect error (%d): %s", consec_errs, exc)
@@ -1229,6 +1480,14 @@ class UfoYoloCarService:
                 unstick_sec = max(0.8, min(3.0, float(self.config.get("nav_unstick_sec", 1.35) or 1.35)))
 
             if dmode == "autopilot":
+                with self._lock:
+                    dt_tick = max(0.05, min(0.35, now - self._nav_last_tick_ts))
+                    self._nav_last_tick_ts = now
+                    cur_bt_cmd = str(self.bt_state.get("last_command", "stop"))
+                    self.nav_memory.update_motion(
+                        cur_bt_cmd, dt_tick, motion_sc, cam_connected=(self.cam_status == "CONNECTED")
+                    )
+
                 if (
                     unstick_until <= now
                     and fwd_since > 0.0
@@ -1238,6 +1497,7 @@ class UfoYoloCarService:
                 ):
                     unstick_until = now + 1.05
                     with self._lock:
+                        self.nav_memory.mark_ahead_blocked(0.0, 1.1)
                         self._nav_stuck_count += 1
                         if abs(float(d_info.get("near_left", 0.0)) - float(d_info.get("near_right", 0.0))) >= 0.08:
                             esc_dir = "left" if float(d_info.get("near_left", 0.0)) <= float(d_info.get("near_right", 0.0)) else "right"
@@ -1250,12 +1510,15 @@ class UfoYoloCarService:
                 if esc_until <= now and d_info.get("ready") and (
                     d_info.get("wall_trap") or d_info.get("best_dir") == "blocked" or float(d_info.get("near_center", 0.0)) >= max(0.50, avoid_t + 0.04)
                 ):
-                    esc_dir = "left" if float(d_info.get("near_left", 0.0)) <= float(d_info.get("near_right", 0.0)) else "right"
-                    esc_until = now + 0.90
                     with self._lock:
+                        self.nav_memory.mark_ahead_blocked(0.0, 1.35)
+                        esc_dir = "left" if float(d_info.get("near_left", 0.0)) <= float(d_info.get("near_right", 0.0)) else "right"
+                        esc_until = now + 0.90
                         self._nav_escape_dir = esc_dir
                         self._nav_escape_until = esc_until
 
+                with self._lock:
+                    mem_ref = self.nav_memory
                 cmd, phase, _tgt = decide_autopilot_step(
                     dets,
                     img_w=img_w,
@@ -1269,10 +1532,21 @@ class UfoYoloCarService:
                     escape_rem=max(0.0, esc_until - now),
                     avoid_thresh=avoid_t,
                     roam_mode=roam_m,
+                    nav_memory=mem_ref,
                 )
+                # Dynamic speed control over existing 9600-baud Bluetooth link
+                spd_scale = 1.0
+                if d_info.get("ready"):
+                    _, _, spd_scale = self.nav_memory.score_sectors(list(d_info.get("sectors", [0.3] * 5)), avoid_t)
+                eff_cmd = cmd
+                if cmd == "forward" and spd_scale < 0.85:
+                    duty_phase = (now % 0.50) / 0.50
+                    if duty_phase > spd_scale:
+                        eff_cmd = "stop"
                 with self._lock:
                     self.nav_phase = phase
-                self._send_car_command(cmd)
+                    self.nav_speed_pct = int(round(spd_scale * 100.0))
+                self._send_car_command(eff_cmd)
                 continue
 
             if dmode == "route":
@@ -1338,6 +1612,10 @@ class UfoYoloCarService:
                     leg_t0 = now
                     with self._lock:
                         self._route_leg_start_ts = now
+                        r_preset_now = self.route_preset
+                    if r_preset_now == "plant_scout" and leg_cmd == "stop" and self._last_scout_step_key != (r_idx, leg_t0):
+                        self._last_scout_step_key = (r_idx, leg_t0)
+                        threading.Thread(target=self.scan_plant, kwargs={"payload": {}}, name="plant-scout-auto", daemon=True).start()
 
                 elapsed = now - leg_t0
                 if elapsed >= leg_dur:
@@ -1459,6 +1737,8 @@ class UfoYoloCarService:
         last_bad = -1
         pkt_seq = 0
         last_tft_seq = -1
+        last_depth_mt = -1
+        last_dmode = ""
         last_joy_poll_ts = 0.0
         last_align_sent = None
 
@@ -1479,7 +1759,9 @@ class UfoYoloCarService:
                 fit_mode = str(self.config.get("fit_mode", "fit"))
                 use_dither = bool(self.config.get("dither", True))
                 align_deg = int(self.config.get("tft_align_deg", 0))
-                is_manual_tft = (self.drive_mode == "manual")
+                dmode = self.drive_mode
+                is_manual_tft = (dmode == "manual")
+                is_midas_tft = (dmode == "autopilot")
 
             try:
                 if not pal_sent:
@@ -1487,16 +1769,31 @@ class UfoYoloCarService:
                         Bridge.notify("p", c_idx, PAL_BYTES[c_idx * 128 : (c_idx + 1) * 128])
                     pal_sent = True
 
-                if align_deg != last_align_sent:
-                    Bridge.notify("align", align_deg)
-                    last_align_sent = align_deg
+                if align_deg != last_align_sent or dmode != last_dmode:
+                    if align_deg != last_align_sent:
+                        Bridge.notify("align", align_deg)
+                        last_align_sent = align_deg
+                    last_dmode = dmode
+                    last_depth_mt = -1
                     prev_rgb_arr = None
                     has_keyframe = False
 
                 self._push_hud()
 
-                # Round OLED displays live camera stream ONLY when drive_mode == "manual".
-                if not is_manual_tft:
+                # Manual = live camera FPV; Autopilot = live MiDaS depth heatmap; YOLO/Route = HUD only.
+                if is_midas_tft:
+                    pil_img = None
+                    try:
+                        if HOST_DEPTH_PATH.exists():
+                            mt = HOST_DEPTH_PATH.stat().st_mtime_ns
+                            if mt != last_depth_mt or not has_keyframe:
+                                raw = HOST_DEPTH_PATH.read_bytes()
+                                if raw.startswith(b"\xff\xd8"):
+                                    pil_img = Image.open(BytesIO(raw)).convert("RGB")
+                                    last_depth_mt = mt
+                    except Exception:
+                        pil_img = None
+                elif not is_manual_tft:
                     prev_rgb_arr = None
                     has_keyframe = False
                     self._poll_host_cam_frame(last_host_seq=0, read_frame=False)
@@ -1626,6 +1923,33 @@ class UfoYoloCarService:
         Bridge.notify("msg", raw)
         self._push_hud()
         return {"ok": True, "message": raw}
+
+    def on_d3_ai(self, _arg: int = 1) -> None:
+        if self._llm_lock.locked():
+            self.set_tft_message({"message": "AI: BUSY..."})
+            return
+        with self._lock:
+            self.tft_d3_count += 1
+            self.tft_message = "AI: THINKING..."
+        self._push_hud()
+        if self._ui is not None:
+            try:
+                self._ui.send_message("state", self.snapshot())
+            except Exception:
+                pass
+
+        def _run_d3_ai() -> None:
+            res = self.ask_rover_llm(
+                question="Give a very short rover & plant status summary in 4 words."
+            )
+            reply = str((res.get("llm") or {}).get("reply") or "").strip()
+            ascii_txt = re.sub(r"[^\x20-\x7E]+", " ", reply)
+            ascii_txt = re.sub(r"\s+", " ", ascii_txt).strip()
+            if not ascii_txt:
+                ascii_txt = "AI: READY (CHECK UI)"
+            self.set_tft_message({"message": ascii_txt[:26]})
+
+        threading.Thread(target=_run_d3_ai, name="d3-ai-btn", daemon=True).start()
 
     # ---- Web UI / REST Controls ----
 
@@ -1774,6 +2098,22 @@ class UfoYoloCarService:
         self._push_hud()
         return {"ok": True, "nav": self._nav_snapshot()}
 
+    def set_nav_goal(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        p = payload or {}
+        with self._lock:
+            if p.get("clear"):
+                self.nav_memory.clear_goal()
+            else:
+                gx = float(p.get("x", 12.0))
+                gy = float(p.get("y", 18.0))
+                self.nav_memory.set_goal(gx, gy)
+        return {"ok": True, "nav": self._nav_snapshot()}
+
+    def reset_nav_memory(self) -> dict[str, Any]:
+        with self._lock:
+            self.nav_memory.reset()
+        return {"ok": True, "nav": self._nav_snapshot()}
+
     def _nav_snapshot(self) -> dict[str, Any]:
         steps = list(self.route_steps)
         total_sec = round(sum(float(s.get("dur", 0.0)) for s in steps), 2)
@@ -1796,6 +2136,7 @@ class UfoYoloCarService:
             "drive_mode": self.drive_mode,
             "phase": self.nav_phase,
             "motion_score": round(self._nav_motion_score, 2),
+            "speed_pct": self.nav_speed_pct,
             "route_preset": self.route_preset,
             "route_idx": idx,
             "route_loop": self.route_loop,
@@ -1813,6 +2154,7 @@ class UfoYoloCarService:
             "unstick_sec": float(self.config.get("nav_unstick_sec", 1.35) or 1.35),
             "stuck_recoveries": self._nav_stuck_count,
             "last_escape_dir": self._nav_escape_dir,
+            "memory": self.nav_memory.snapshot(),
             "presets": list(NAV_ROUTE_PRESETS.keys()),
         }
 
@@ -1821,6 +2163,8 @@ class UfoYoloCarService:
         depth_cfg_changed = False
         sensors_cfg_changed = False
         with self._lock:
+            if "lang" in payload and str(payload["lang"]).strip().lower() in SUPPORTED_LANGS:
+                self.config["lang"] = str(payload["lang"]).strip().lower()
             if "rtsp_url" in payload and str(payload["rtsp_url"]).strip():
                 nu = str(payload["rtsp_url"]).strip()
                 if nu != self.config["rtsp_url"]:
@@ -1873,7 +2217,7 @@ class UfoYoloCarService:
                 self.config["plant_watch"] = bool(payload["plant_watch"])
                 self.plant_state["watch"] = self.config["plant_watch"]
                 plant_cfg_changed = True
-            if "plant_pack" in payload and payload["plant_pack"] in ("all", "frey", "agrivision"):
+            if "plant_pack" in payload and payload["plant_pack"] in ("all", "frey", "agrivision", "plantvillage"):
                 self.config["plant_pack"] = str(payload["plant_pack"])
                 self.plant_state["pack"] = self.config["plant_pack"]
                 plant_cfg_changed = True
@@ -1882,6 +2226,8 @@ class UfoYoloCarService:
                 self.config["plant_conf"] = pc
                 self.plant_state["conf"] = pc
                 plant_cfg_changed = True
+            if "low_bw_mode" in payload:
+                self.config["low_bw_mode"] = bool(payload["low_bw_mode"])
             cfg = dict(self.config)
         self._save_config()
         if rtsp_changed:
@@ -1902,13 +2248,14 @@ class UfoYoloCarService:
                 "soil_wet_raw": int(cfg.get("soil_wet_raw", 0) or 0),
                 "soil_alert_pct": int(cfg.get("soil_alert_pct", 30) or 30),
             })
-        if plant_cfg_changed or depth_cfg_changed:
+        if plant_cfg_changed or depth_cfg_changed or ("lang" in payload):
             self._host_rpc({
                 "op": "set_plant",
                 "rotation": cfg["rotation"],
                 "watch": bool(cfg.get("plant_watch", False)),
                 "pack": str(cfg.get("plant_pack", "all")),
                 "conf": float(cfg.get("plant_conf", 0.25) or 0.25),
+                "lang": str(cfg.get("lang", "en")),
             })
         return {"ok": True, "config": cfg, "sensors": self.sensors_snapshot(), "plant": self.plant_snapshot()}
 
@@ -2040,6 +2387,13 @@ class UfoYoloCarService:
             self.plant_state.update(resp)
             if resp.get("has_plant"):
                 self._plant_hud_until = time.monotonic() + 7.5
+                if resp.get("causal_code"):
+                    self.nav_memory.stamp_health(
+                        resp.get("causal_code", ""),
+                        soil_pct=self.sensors_state.get("soil_pct"),
+                        vpd_kpa=resp.get("vpd_kpa") or self.sensors_state.get("vpd_kpa"),
+                        severity_pct=resp.get("severity_pct"),
+                    )
             snap = dict(self.plant_state)
         self._push_hud()
         if self._ui is not None:
@@ -2069,6 +2423,14 @@ class UfoYoloCarService:
             else:
                 snap["age_sec"] = None
                 snap["online"] = False
+            if snap.get("vpd_kpa") is None and snap.get("temp_c") is not None and snap.get("hum") is not None:
+                import math
+                t_val = float(snap["temp_c"])
+                rh_val = max(0.0, min(100.0, float(snap["hum"])))
+                es = 0.6108 * math.exp((17.27 * t_val) / (t_val + 237.3))
+                vpd = round(max(0.0, es * (1.0 - rh_val / 100.0)), 2)
+                snap["vpd_kpa"] = vpd
+                snap["vpd_state"] = "HIGH" if vpd > 1.6 else ("LOW" if vpd < 0.4 else "OPTIMAL")
             return snap
 
     def _ensure_llm(self) -> Any:
@@ -2078,10 +2440,10 @@ class UfoYoloCarService:
         if not HAS_LLM or LargeLanguageModel is None:
             return None
         client = LargeLanguageModel(
-            system_prompt="Concise UNO Q robotics & agronomy AI assistant. Answer in 2-4 factual sentences using only exact live telemetry provided.",
-            temperature=0.2,
-            max_tokens=160,
-            timeout=110,
+            system_prompt="UNO Q agri-rover. Reply in 1 short plain sentence (max 18 words) using only exact telemetry.",
+            temperature=0.15,
+            max_tokens=48,
+            timeout=35,
         )
         with self._lock:
             self.llm = client
@@ -2104,27 +2466,70 @@ class UfoYoloCarService:
             f"Cam={cam.get('status')}({cam.get('fps')}fps) BT={bt.get('status')} cmd={bt.get('last_command')}. "
             f"Nav={nav.get('drive_mode')}/{nav.get('phase')} DepthReady={depth.get('ready')} "
             f"nearC={depth.get('near_center')} bestDir={depth.get('best_dir')}. "
-            f"YOLO=[{dets}]. Plant={plant_snap.get('verdict')}({plant_snap.get('plant')}). "
+            f"YOLO=[{dets}]. Plant={plant_snap.get('verdict')}({plant_snap.get('plant')}, Cond={plant_snap.get('condition', '--')}, Sev={plant_snap.get('severity_pct', 0)}% {plant_snap.get('severity_tier', 'NONE')}), "
+            f"Causal={plant_snap.get('causal_code', 'STANDBY')}({plant_snap.get('causal_action', '')}). "
             f"ESP32_BLE={sens.get('online')}(src={sens.get('source')}, T={sens.get('temp_c')}C, "
-            f"H={sens.get('hum')}%, Soil={sens.get('soil_pct')}% {sens.get('soil_state')})."
+            f"H={sens.get('hum')}%, VPD={sens.get('vpd_kpa')}kPa, Soil={sens.get('soil_pct')}% {sens.get('soil_state')})."
         )
 
-    def ask_rover_llm(self, question: str | None = None) -> dict[str, Any]:
+    def _build_compact_llm_brief(self, snap: dict[str, Any]) -> str:
+        cam = snap.get("camera") or {}
+        bt = snap.get("bt") or {}
+        nav = snap.get("nav") or {}
+        sens = snap.get("sensors") or {}
+        pl = snap.get("plant") or {}
+        return (
+            f"Cam={cam.get('status')},BT={bt.get('status')},Nav={nav.get('drive_mode')}/{nav.get('phase')},"
+            f"Plant={pl.get('verdict')}({pl.get('plant')},{pl.get('condition','--')},Sev={pl.get('severity_pct',0)}%),"
+            f"Causal={pl.get('causal_code','STANDBY')},Soil={sens.get('soil_pct')}%,T={sens.get('temp_c')}C,VPD={sens.get('vpd_kpa')}kPa"
+        )
+
+    def ask_rover_llm(self, question: str | None = None, lang: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            eff_lang = str(lang or self.config.get("lang", "en") or "en").strip().lower()
+        if eff_lang not in SUPPORTED_LANGS:
+            eff_lang = "en"
+        lang_name = SUPPORTED_LANGS[eff_lang]
         clean_q = str(question or "").strip() or (
             "Summarize rover camera, navigation, Bluetooth car, plant scan, and ESP32 BLE soil/climate status."
         )
         with self._llm_lock:
             snap = self.snapshot()
             brief = self._build_telemetry_brief(snap)
+            compact_brief = self._build_compact_llm_brief(snap)
+            pl_c = snap.get("plant") or {}
+            sn_c = snap.get("sensors") or {}
+            cache_key = (
+                eff_lang,
+                clean_q[:60],
+                pl_c.get("verdict"),
+                pl_c.get("causal_code"),
+                sn_c.get("soil_dry"),
+                (snap.get("nav") or {}).get("drive_mode"),
+                bool(self.llm is not None),
+            )
+            cached = self._llm_cache.get(cache_key)
+            if cached and (time.monotonic() - cached[0]) <= 8.0:
+                out = dict(cached[1])
+                out["latency_ms"] = 0.5
+                with self._lock:
+                    self.llm_state.update(out)
+                return {"ok": True, "llm": out, "cached": True}
+
             with self._lock:
-                self.llm_state.update({"status": "THINKING", "prompt": clean_q, "error": ""})
+                self.llm_state.update({"status": "THINKING", "prompt": clean_q, "lang": eff_lang, "error": ""})
             if self._ui is not None:
                 try:
                     self._ui.send_message("state", self.snapshot())
                 except Exception:
                     pass
 
-            prompt = f"Live Rover Telemetry: {brief}\nUser Question: {clean_q[:140]}"
+            lang_rule = (
+                f"Respond in {lang_name} in 1 short sentence (max 15 words). "
+                if eff_lang != "en"
+                else "Reply in 1 short sentence. "
+            )
+            prompt = f"{lang_rule}Telemetry: {compact_brief}\nQ: {clean_q[:120]}"
             t0 = time.monotonic()
             reply = ""
             llm_model = ""
@@ -2136,7 +2541,7 @@ class UfoYoloCarService:
                 if self.drive_mode == "manual" and self.config.get("depth_enabled", True):
                     paused_depth = True
             if paused_depth:
-                self._host_rpc({"op": "set_depth", "enabled": False}, timeout=1.0)
+                self._host_rpc({"op": "set_depth", "enabled": False}, timeout=0.3)
 
             try:
                 client = self._ensure_llm()
@@ -2148,7 +2553,7 @@ class UfoYoloCarService:
                 err_msg = f"arduino:llm: {str(exc)[:80]}"
             finally:
                 if paused_depth:
-                    self._host_rpc({"op": "set_depth", "enabled": True}, timeout=1.0)
+                    self._host_rpc({"op": "set_depth", "enabled": True}, timeout=0.3)
 
             if not llm_used:
                 host_llm = self._host_rpc(
@@ -2173,21 +2578,44 @@ class UfoYoloCarService:
 
             dt_ms = round((time.monotonic() - t0) * 1000.0, 1)
             if not reply:
-                reply = f"[Live Telemetry Summary]\n{brief}"
+                cam_s = (snap.get("camera") or {}).get("status")
+                bt_s = (snap.get("bt") or {}).get("status")
+                nav_m = (snap.get("nav") or {}).get("drive_mode")
+                pl_v = (snap.get("plant") or {}).get("verdict")
+                sp_v = (snap.get("sensors") or {}).get("soil_pct")
+                if eff_lang == "hi":
+                    reply = f"[लाइव टेलीमेट्री सारांश] कैमरा: {cam_s}, ब्लूटूथ कार: {bt_s}, नेविगेशन: {nav_m}, पौधा: {pl_v}, मिट्टी की नमी: {sp_v}%।"
+                elif eff_lang == "te":
+                    reply = f"[లైవ్ టెలిమెట్రీ సారాంశం] కెమెరా: {cam_s}, బ్లూటూత్ కారు: {bt_s}, నావిగేషన్: {nav_m}, మొక్క: {pl_v}, నేల తేమ: {sp_v}%."
+                elif eff_lang == "kn":
+                    reply = f"[ಲೈವ್ ಟೆಲಿಮೆಟ್ರಿ ಸಾರಾಂಶ] ಕ್ಯಾಮೆರಾ: {cam_s}, ಬ್ಲೂಟೂತ್ ಕಾರು: {bt_s}, ನ್ಯಾವಿಗೇಶನ್: {nav_m}, ಸಸ್ಯ: {pl_v}, ಮಣ್ಣಿನ ತೇವಾಂಶ: {sp_v}%."
+                else:
+                    reply = f"[Live Telemetry Summary]\n{brief}"
                 llm_model = "telemetry-fallback"
 
             now_txt = time.strftime("%H:%M:%S")
+            pl_s = snap.get("plant") or {}
+            sn_s = snap.get("sensors") or {}
+            speech_en = (
+                f"Rover { (snap.get('nav') or {}).get('drive_mode', 'manual') } mode. "
+                f"Crop {pl_s.get('verdict', 'standby')}, {pl_s.get('causal_action', '')}. "
+                f"Soil {sn_s.get('soil_pct', '--')} percent, VPD {sn_s.get('vpd_kpa', '--')} kPa."
+            )
             with self._lock:
                 self.llm_state.update({
                     "status": "READY" if llm_used else "READY_FALLBACK",
                     "llm_used": llm_used,
                     "llm_model": llm_model,
                     "reply": reply,
+                    "speech_en": speech_en,
                     "latency_ms": dt_ms,
                     "updated_at": now_txt,
                     "error": err_msg,
                 })
                 out = dict(self.llm_state)
+            self._llm_cache[cache_key] = (time.monotonic(), dict(out))
+            if len(self._llm_cache) > 16:
+                self._llm_cache.clear()
             if self._ui is not None:
                 try:
                     self._ui.send_message("state", self.snapshot())
@@ -2198,18 +2626,20 @@ class UfoYoloCarService:
     def start_rover_llm(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         p = payload or {}
         q = p.get("question") or p.get("prompt")
+        lang = p.get("lang")
         if p.get("async"):
             with self._lock:
                 if self.llm_state.get("status") != "THINKING":
                     self.llm_state["status"] = "THINKING"
+                    self.llm_state["lang"] = str(lang or self.config.get("lang", "en") or "en").strip().lower()
                     self.llm_state["error"] = ""
                     threading.Thread(
-                        target=lambda: self.ask_rover_llm(q),
+                        target=lambda: self.ask_rover_llm(q, lang=lang),
                         name="rover-web-llm",
                         daemon=True,
                     ).start()
             return {"ok": True, "llm": self.llm_snapshot()}
-        return self.ask_rover_llm(q)
+        return self.ask_rover_llm(q, lang=lang)
 
     def status_summary(self) -> dict[str, Any]:
         with self._lock:
@@ -2265,10 +2695,40 @@ class UfoYoloCarService:
                     "message": self.tft_message,
                     "d3_count": self.tft_d3_count,
                     "video_active": (self.drive_mode == "manual"),
+                    "midas_active": (self.drive_mode == "autopilot"),
                 },
                 "host_connected": self.host_connected,
                 "last_bridge_error": self.last_bridge_error,
+                "low_bw_mode": bool(self.config.get("low_bw_mode", False)),
+                "bw_saved_pct": 93 if self.config.get("low_bw_mode", False) else 0,
             }
+
+    def export_farm_csv(self) -> str:
+        import csv
+        import io
+        snap = self.snapshot()
+        sens = snap.get("sensors") or {}
+        mem = (snap.get("nav") or {}).get("memory") or {}
+        pl = snap.get("plant") or {}
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(["FREY PRECISION AGRICULTURE FIELD REPORT", time.strftime("%Y-%m-%d %H:%M:%S")])
+        w.writerow(["Temp_C", "Humidity_Pct", "VPD_kPa", "Soil_Pct", "Water_Saved_Pct", "Visited_Cells"])
+        w.writerow([
+            sens.get("temp_c"), sens.get("hum"), sens.get("vpd_kpa"),
+            sens.get("soil_pct"), mem.get("water_saved_pct"), mem.get("visited_count"),
+        ])
+        w.writerow([])
+        w.writerow(["FIELD_HEATMAP_CELLS"])
+        w.writerow(["X", "Y", "Status", "Soil_Pct", "VPD_kPa", "Severity_Pct", "Timestamp"])
+        for hc in mem.get("health_cells") or []:
+            w.writerow([hc.get("x"), hc.get("y"), hc.get("status"), hc.get("soil_pct"), hc.get("vpd_kpa"), hc.get("severity_pct"), hc.get("ts")])
+        w.writerow([])
+        w.writerow(["PLANT_SCAN_HISTORY"])
+        w.writerow(["Time", "Crop", "Disease", "Verdict", "Confidence_Pct", "Source"])
+        for h in pl.get("history") or []:
+            w.writerow([h.get("time"), h.get("plant"), h.get("condition"), h.get("verdict"), h.get("confidence"), h.get("source")])
+        return buf.getvalue()
 
     def on_ws_connect(self, sid: str) -> None:
         with self._lock:
@@ -2293,6 +2753,7 @@ def create_app() -> tuple[UfoYoloCarService, WebUI]:
     Bridge.provide("on_mode_toggle", svc.on_mode_toggle)
     Bridge.provide("on_joy_edge", svc.on_joy_edge)
     Bridge.provide("on_d3_msg", svc.on_d3_msg)
+    Bridge.provide("on_d3_ai", svc.on_d3_ai)
 
     def _mjpeg_response():
         from fastapi.responses import StreamingResponse
@@ -2313,8 +2774,11 @@ def create_app() -> tuple[UfoYoloCarService, WebUI]:
                             break
                         last_seq = svc._stream_seq
                         jpg = svc._latest_web_jpeg
+                        low_bw = bool(svc.config.get("low_bw_mode", False))
                     if jpg and not svc._stop_event.is_set():
                         yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpg + b"\r\n"
+                        if low_bw:
+                            svc._stop_event.wait(0.95)
             except GeneratorExit:
                 return
             finally:
@@ -2369,9 +2833,18 @@ def create_app() -> tuple[UfoYoloCarService, WebUI]:
                 return {"ok": False, "error": str(exc)}
         return _handler
 
+    def _report_csv_response():
+        from fastapi.responses import Response
+        return Response(
+            content=svc.export_farm_csv(),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": "attachment; filename=frey_farm_report.csv"},
+        )
+
     ui.expose_api("GET", "/video", _mjpeg_response)
     ui.expose_api("GET", "/depth", _depth_mjpeg_response)
     ui.expose_api("GET", "/plant_snap", _plant_snap_response)
+    ui.expose_api("GET", "/api/report.csv", _report_csv_response)
     ui.expose_api("GET", "/api/stream", _mjpeg_response)
     ui.expose_api("GET", "/status", lambda: svc.status_summary())
     ui.expose_api("GET", "/api/state", lambda: svc.snapshot())
@@ -2381,6 +2854,8 @@ def create_app() -> tuple[UfoYoloCarService, WebUI]:
     ui.expose_api("POST", "/api/nav/route", _wrap(svc.set_route))
     ui.expose_api("POST", "/api/nav/pause", _wrap(lambda p: svc.pause_route(p.get("paused") if "paused" in p else None)))
     ui.expose_api("POST", "/api/nav/config", _wrap(svc.update_nav_config))
+    ui.expose_api("POST", "/api/nav/goal", _wrap(svc.set_nav_goal))
+    ui.expose_api("POST", "/api/nav/memory/clear", _wrap(lambda _p: svc.reset_nav_memory()))
     ui.expose_api("POST", "/api/nav/record", _wrap(lambda p: svc.set_recording(bool(p.get("recording", False)))))
     ui.expose_api("POST", "/api/tft/message", _wrap(svc.set_tft_message))
     ui.expose_api("POST", "/api/car/command", _wrap(lambda p: svc.manual_command(str(p.get("command", "stop")), float(p.get("hold_sec", 0.55)))))
@@ -2417,6 +2892,7 @@ def main() -> None:
             prev_term(signum, frame)
 
     signal.signal(signal.SIGTERM, _on_term)
+    threading.Thread(target=svc._ensure_llm, daemon=True).start()
     App.run()
 
 

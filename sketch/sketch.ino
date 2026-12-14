@@ -5,7 +5,7 @@
 // Exact Wiring (STM32U585 MCU Header - 3.3V Logic):
 //   GC9A01A:     VCC -> 3.3V, GND -> GND, SCL -> D13, SDA -> D11, CS -> D10, DC -> D8, RST -> D9
 //   Joystick:    VCC -> 3.3V, GND -> GND, VRx -> A0, VRy -> A1, SW -> D2 (INPUT_PULLUP)
-//   D3 Button:   One leg -> D3 (INPUT_PULLUP), other leg -> GND (cycles custom OLED message)
+//   D3 Button:   One leg -> D3 (INPUT_PULLUP), other leg -> GND (triggers Rover LLM & shows reply on TFT)
 
 #include <SPI.h>
 #include <Adafruit_GFX.h>
@@ -26,7 +26,7 @@
 #define JOY_X        A0
 #define JOY_Y        A1
 #define JOY_SW        2
-#define MSG_BTN_PIN   3  // Push button to GND (INPUT_PULLUP) -> cycles OLED message
+#define MSG_BTN_PIN   3  // Push button to GND (INPUT_PULLUP) -> triggers Rover AI LLM & shows reply on TFT
 
 #define SCREEN_W 240
 #define SCREEN_H 240
@@ -302,7 +302,7 @@ struct JoyState {
   int centerX = 2048;
   int centerY = 2048;
   bool flipX = false;
-  bool flipY = false;
+  bool flipY = true;
   bool swapXY = false;
   float x = 0.0f;
   float y = 0.0f;
@@ -425,16 +425,23 @@ static inline uint16_t avg565(uint16_t a, uint16_t b) {
 
 static void renderVideoToFb() {
   // Camera output ONLY in Manual mode (hudAutoMode == 0).
-  // All autonomous/YOLO/route modes show a pure telemetry + message screen.
-  if (hudAutoMode != 0) {
+  // MiDaS depth heatmap shows in Autopilot mode (hudAutoMode == 2).
+  // YOLO (1) and Route (3) show a pure telemetry + message screen.
+  if (hudAutoMode != 0 && hudAutoMode != 2) {
     fb.fillScreen(C_BG);
     return;
   }
   if (!hasAnyFrame) {
     fb.fillScreen(C_BG);
-    drawCentered(120, 96, "MANUAL FPV MODE", C_CYAN, 2);
-    drawCentered(120, 120, "CAMERA FEED LIVE ONLY HERE", C_SILVER, 1);
-    drawCentered(120, 138, "CONNECTING STREAM...", C_YELLOW, 1);
+    if (hudAutoMode == 2) {
+      drawCentered(120, 96, "AUTOPILOT MIDAS", C_GREEN, 2);
+      drawCentered(120, 120, "DEPTH VISION ACTIVE", C_SILVER, 1);
+      drawCentered(120, 138, "LOADING DEPTH MAP...", C_YELLOW, 1);
+    } else {
+      drawCentered(120, 96, "MANUAL FPV MODE", C_CYAN, 2);
+      drawCentered(120, 120, "CAMERA FEED LIVE ONLY HERE", C_SILVER, 1);
+      drawCentered(120, 138, "CONNECTING STREAM...", C_YELLOW, 1);
+    }
     return;
   }
 
@@ -600,26 +607,29 @@ static void drawHudOverlay() {
     fb.drawLine(ax0, ay0, ax1, ay1, ringCol);
   }
 
-  if (autoM == 0) {
-    // MANUAL MODE: live camera video + crosshair reticle + compact HUD
-    int hx0, hy0, hx1, hy1, vx0, vy0, vx1, vy1;
-    rotForward(112, 120, &hx0, &hy0); rotForward(117, 120, &hx1, &hy1);
-    fb.drawLine(hx0, hy0, hx1, hy1, ringCol);
-    rotForward(123, 120, &hx0, &hy0); rotForward(128, 120, &hx1, &hy1);
-    fb.drawLine(hx0, hy0, hx1, hy1, ringCol);
-    rotForward(120, 112, &vx0, &vy0); rotForward(120, 117, &vx1, &vy1);
-    fb.drawLine(vx0, vy0, vx1, vy1, ringCol);
-    rotForward(120, 123, &vx0, &vy0); rotForward(120, 128, &vx1, &vy1);
-    fb.drawLine(vx0, vy0, vx1, vy1, ringCol);
+  if (autoM == 0 || autoM == 2) {
+    // MANUAL (0): live camera video + crosshair | AUTOPILOT (2): live MiDaS depth heatmap
+    if (autoM == 0) {
+      int hx0, hy0, hx1, hy1, vx0, vy0, vx1, vy1;
+      rotForward(112, 120, &hx0, &hy0); rotForward(117, 120, &hx1, &hy1);
+      fb.drawLine(hx0, hy0, hx1, hy1, ringCol);
+      rotForward(123, 120, &hx0, &hy0); rotForward(128, 120, &hx1, &hy1);
+      fb.drawLine(hx0, hy0, hx1, hy1, ringCol);
+      rotForward(120, 112, &vx0, &vy0); rotForward(120, 117, &vx1, &vy1);
+      fb.drawLine(vx0, vy0, vx1, vy1, ringCol);
+      rotForward(120, 123, &vx0, &vy0); rotForward(120, 128, &vx1, &vy1);
+      fb.drawLine(vx0, vy0, vx1, vy1, ringCol);
+    }
 
-    drawRotCapsulePill(120, 23, 108, 15, 7, C_PANEL, ringCol);
-    char topBuf[26];
-    snprintf(topBuf, sizeof(topBuf), "MAN %s %luF", cmdStr, tftFpsX10 / 10UL);
+    drawRotCapsulePill(120, 23, 118, 15, 7, C_PANEL, ringCol);
+    char topBuf[28];
+    snprintf(topBuf, sizeof(topBuf), "%s %s %luF",
+             (autoM == 2) ? "MIDAS" : "MAN", cmdStr, tftFpsX10 / 10UL);
     drawRotCenteredText(120, 23, topBuf, C_WHITE);
 
     if (yoloStr[0]) {
-      drawRotCapsulePill(120, 39, 124, 13, 6, C_BG, C_BORDER);
-      drawRotCenteredText(120, 39, yoloStr, C_CYAN);
+      drawRotCapsulePill(120, 39, 132, 13, 6, C_BG, C_BORDER);
+      drawRotCenteredText(120, 39, yoloStr, (autoM == 2) ? C_GREEN : C_CYAN);
     }
 
     if (msgStr[0]) {
@@ -653,7 +663,7 @@ static void drawHudOverlay() {
       drawRotCenteredText(120, 164, msgStr, C_YELLOW);
     } else {
       drawRotCapsulePill(120, 164, 144, 15, 7, C_BG, C_BORDER);
-      drawRotCenteredText(120, 164, "D3 BTN: SET MSG", C_SILVER);
+      drawRotCenteredText(120, 164, "D3 BTN: ASK AI", C_SILVER);
     }
   }
 
@@ -811,7 +821,7 @@ void setup() {
   calibrateJoystickCenter();
 
   tft.begin(40000000);
-  tft.setRotation(0);
+  tft.setRotation(2);
   tft.fillScreen(C_BLACK);
   initTileCircleMask();
 
@@ -852,15 +862,13 @@ void loop() {
 
   updateJoystick(nowMs);
 
-  // Physical D3 message button (D3 -> GND): cycles custom OLED status message
+  // Physical D3 AI button (D3 -> GND): triggers Rover LLM and displays reply on TFT
   if (pollMsgButtonEdge(nowMs)) {
     k_mutex_lock(&stateMutex, K_FOREVER);
-    d3MsgIdx = (uint8_t)((d3MsgIdx + 1) % 6);
-    snprintf(hudCustomMsg, sizeof(hudCustomMsg), "%s", D3_PRESETS[d3MsgIdx]);
+    snprintf(hudCustomMsg, sizeof(hudCustomMsg), "AI: THINKING...");
     hudDirty = true;
-    int pushedIdx = (int)d3MsgIdx;
     k_mutex_unlock(&stateMutex);
-    Bridge.notify("on_d3_msg", pushedIdx);
+    Bridge.notify("on_d3_ai", 1);
   }
 
   // Long hold >= 650ms toggles AUTO (YOLO tracking) <-> MANUAL

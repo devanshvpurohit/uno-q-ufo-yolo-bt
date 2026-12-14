@@ -1,4 +1,5 @@
 {
+  "lang": "en",
   "rtsp_url": "rtsp://192.168.1.1:7070/webcam",
   "rotation": 270,
   "tft_align_deg": -48,
@@ -19,6 +20,7 @@
   "plant_watch": false,
   "plant_pack": "all",
   "plant_conf": 0.25,
+  "low_bw_mode": true,
   "nav_avoid_thresh": 0.55,
   "nav_roam_mode": "hold",
   "nav_unstick_sec": 1.6
